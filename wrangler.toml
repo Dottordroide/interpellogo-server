@@ -1,0 +1,8 @@
+name = "interpellogo"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "interpellogo"
+database_id = "e8216904-493d-4b45-a813-5c7bb042cfb3"
