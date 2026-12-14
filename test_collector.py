@@ -55,4 +55,17 @@ class QualityTest(unittest.TestCase):
     if url.endswith('/notice'):raise ValueError('404')
     return b'<a href="/notice">Interpello A045 docenti</a>',url
   with patch('collector.Client',C):self.assertEqual(scan(dict(self.src,url='https://school.example/',kind='html')),[])
+class NationalRegressionTest(unittest.TestCase):
+ def test_six_columns(self):
+  class Mock:
+   def get(self,*args):return b'<table><tr><td>12/12/2026</td><td>Lombardia</td><td>Milano</td><td>IC Demo</td><td>A045</td><td>Scadenza: 20/12/2099 10:30 <a href="nazionale_documenti.php?k=demo">Vai</a></td></tr></table>',args[0]
+  r=national({'url':'https://example.org/nazionali.php'},Mock());self.assertEqual(len(r),1);self.assertEqual(r[0]['deadline'],'2099-12-20T10:30');self.assertEqual(r[0]['codes'],'A045')
+ def test_unrecognized_markup(self):
+  class Mock:
+   def get(self,*args):return b'<html><a href="nazionale_documenti.php?k=demo">Vai</a></html>',args[0]
+  with self.assertRaisesRegex(ValueError,'0 righe, 1 link documenti'):national({'url':'https://example.org/nazionali.php'},Mock())
+ def test_deadline_in_last_cell(self):
+  class Mock:
+   def get(self,*args):return b'<table><tr><td>12/12/2026</td><td>Lombardia</td><td>Milano</td><td>IC Demo</td><td>A047</td><td>Supplenza</td><td>Scadenza: 20/12/2099 10:30 <a href="nazionale_documenti.php?k=demo">Vai</a></td></tr></table>',args[0]
+  r=national({'url':'https://example.org/nazionali.php'},Mock());self.assertEqual(r[0]['deadline'],'2099-12-20T10:30')
 if __name__=='__main__':unittest.main()

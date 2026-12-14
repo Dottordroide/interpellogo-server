@@ -149,15 +149,16 @@ def national(src,client):
     y=current_year(); raw,url=client.get(src['url']+'?'+urlencode({'as':f'{y}/{y+1}','stato':'tutti'}),5_000_000); soup=BeautifulSoup(raw,'html.parser'); rows=[]; recognized=0
     for tr in soup.select('tr'):
         cells=tr.find_all('td',recursive=False)
-        if len(cells)<7:continue
-        a=tr.select_one('a[href*="nazionale_documenti.php"]') or cells[-1].find('a',href=True)
+        if len(cells)<6:continue
+        a=tr.select_one('a[href*="nazionale_documenti.php"]')
+        if a is None and len(cells)>=7:a=cells[-1].find('a',href=True)
         if not a:continue
         link=urljoin(url,a['href']); school,code,detail=[clean(cells[i].get_text(' ')) for i in [3,4,5]]
         if not link.startswith('https://') or not school or not codes(code):continue
         if not re.fullmatch(r'(?i)Abruzzo|Basilicata|Calabria|Campania|Emilia[- ]Romagna|Friuli[- ]Venezia[- ]Giulia|Lazio|Liguria|Lombardia|Marche|Molise|Piemonte|Puglia|Sardegna|Sicilia|Toscana|Trentino[- ]Alto Adige|Umbria|Valle d[’\']Aosta|Veneto',clean(cells[1].get_text(' '))):continue
         recognized+=1
         if EXCLUDE.search(clean(tr.get_text(' '))[:150]):continue
-        r=qualify(dict(region=clean(cells[1].get_text(' ')),province=clean(cells[2].get_text(' ')),school=school),link,school+' – '+code,detail,code,clean(cells[0].get_text(' ')))
+        r=qualify(dict(region=clean(cells[1].get_text(' ')),province=clean(cells[2].get_text(' ')),school=school),link,school+' – '+code,clean(' '.join(c.get_text(' ') for c in cells[5:])),code,clean(cells[0].get_text(' ')))
         if r:rows.append(r)
     # Alternative markup with explicit header labels (rather than assuming indexes).
     if not recognized:
@@ -172,7 +173,9 @@ def national(src,client):
                 vals=[clean(c.get_text(' ')) for c in cells]; recognized+=1
                 r=qualify(dict(region=vals[ri],province=vals[pi],school=vals[si]),urljoin(url,a['href']),vals[si]+' – '+vals[ci],clean(tr.get_text(' ')),vals[ci])
                 if r:rows.append(r)
-    if not recognized:raise ValueError(f'Tabella nazionale non riconosciuta: {len(soup.select("tr"))} righe, {len(soup.select("a[href*=nazionale_documenti.php]"))} link documenti')
+    if not recognized:
+        links=soup.select('a[href*="nazionale_documenti.php"]')
+        raise ValueError(f'Tabella nazionale non riconosciuta: {len(soup.select("tr"))} righe, {len(links)} link documenti')
     return rows[:1200]
 def parse_links(raw,url):
     soup=BeautifulSoup(raw,'html.parser'); out=[]; discover=[]
