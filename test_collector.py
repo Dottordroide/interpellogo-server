@@ -119,4 +119,103 @@ class FileTitleTest(unittest.TestCase):
   found,_=parse_links(b'<a href="/esito.pdf">ESITO_INTERPELLO_A045.pdf</a>', 'https://school.example/')
   self.assertEqual(found,[])
 
+class OfficeHtmlAndRobotsTest(unittest.TestCase):
+ def test_office_html_notice(self):
+  from collector import scan_office
+  class Mock:
+   def get(self,url,*args):
+    if url.endswith('/list'):return b'<a href="/article">Interpello personale docente A045</a>',url
+    return b'<article><h1>Interpello docente A045</h1><p>Avviso per supplenza docente. Scadenza: 20/12/2099 ore 10:30</p></article>',url
+  r=scan_office(dict(url='https://office.example/list',region='Lazio',province='Roma',school='UST Roma'),Mock())
+  self.assertEqual(len(r),1);self.assertEqual(r[0]['codes'],'A045');self.assertEqual(r[0]['deadline'],'2099-12-20T10:30')
+ def test_office_generic_html_not_notice(self):
+  from collector import office_documents
+  class Mock:
+   def get(self,url,*args):return b'<article><h1>Interpelli</h1><p>Avviso supplenza docente A045 Scadenza: 20/12/2099</p></article>',url
+  self.assertEqual(office_documents(Mock(),'https://office.example/list',{}),[])
+ def test_robots_error_shared(self):
+  from collector import Client
+  from unittest.mock import patch
+  root='https://blocked-test.example'; calls=[]
+  def raw(self,url,maxbytes):
+   calls.append(url);raise ValueError('403')
+  try:
+   with patch('collector.public',side_effect=lambda x:x),patch.object(Client,'raw',raw):
+    for suffix in ('/a','/b'):
+     with self.assertRaises(ValueError):Client().get(root+suffix)
+   self.assertEqual(calls,[root+'/robots.txt'])
+  finally:Client._robot_errors.pop(root,None)
+ def test_robots_disallow_shared(self):
+  from collector import Client
+  from unittest.mock import patch
+  root='https://deny-test.example'; calls=[]
+  def raw(self,url,maxbytes):
+   calls.append(url);return b'User-agent: *\nDisallow: /\n',url
+  try:
+   with patch('collector.public',side_effect=lambda x:x),patch.object(Client,'raw',raw):
+    for suffix in ('/a','/b'):
+     with self.assertRaisesRegex(ValueError,'robots.txt non consente'):Client().get(root+suffix)
+   self.assertEqual(calls,[root+'/robots.txt'])
+  finally:Client._robots.pop(root,None)
+
+class SemanticTest(unittest.TestCase):
+ def test_ai_adds_alternative_notice(self):
+  from unittest.mock import patch
+  from collector import parse_links
+  class Fake:
+   ready=True
+   def scores(self,kind,texts):return {t[:700]:(0.85,0.3) for t in texts}
+   def extras(self,n):self.n=n
+  fake=Fake()
+  html='<a href="/standard">Interpello A045</a><a href="/other">Ricerca urgente di insegnanti per supplenze</a><a href="/bad">Esito interpello per supplenze</a><a href="/section">Comunicazioni personale docente</a>'.encode()
+  with patch('collector.AI',fake):found,pages=parse_links(html,'https://school.example/')
+  self.assertEqual({x[0] for x in found},{'https://school.example/standard','https://school.example/other'})
+  self.assertIn('https://school.example/section',pages);self.assertEqual(fake.n,1)
+ def test_ai_low_score_preserves_ordinary(self):
+  from unittest.mock import patch
+  from collector import parse_links
+  class Fake:
+   ready=True
+   def scores(self,kind,texts):return {t[:700]:(0.2,-0.1) for t in texts}
+   def extras(self,n):pass
+  with patch('collector.AI',Fake()):
+   found,_=parse_links(b'<a href="/a">Interpello A045</a><a href="/b">Ricerca urgente di insegnanti per supplenze</a>','https://school.example/')
+  self.assertEqual(found,[('https://school.example/a','Interpello A045')])
+ def test_model_disabled(self):
+  from semantic_ai import SemanticAI
+  from unittest.mock import patch
+  with patch.dict('os.environ',{'ENABLE_AI':'0'}):
+   ai=SemanticAI();ai.start()
+  self.assertFalse(ai.ready);self.assertEqual(ai.scores('notice',['test']),{});self.assertEqual(ai.stats()['aiMode'],'disabled')
+ def test_mock_inference_cache(self):
+  try:import numpy as np
+  except ImportError:self.skipTest('NumPy non disponibile; AI opzionale')
+  from semantic_ai import SemanticAI
+  class Model:
+   def encode(self,texts,**kwargs):return np.array([[1.,0.]]*len(texts))
+  a=SemanticAI();a.model=Model();a.refs={'notice':np.array([[1.,0.],[1.,0.],[1.,0.],[0.,1.],[0.,1.]])}
+  self.assertEqual(a.scores('notice',['test'])['test'],(1.,1.));a.scores('notice',['test'])
+  self.assertEqual(a.stats()['aiScored'],1)
+ def test_inference_failure_fallback(self):
+  from semantic_ai import SemanticAI
+  class Model:
+   def encode(self,*a,**kw):raise RuntimeError('demo')
+  a=SemanticAI();a.model=Model()
+  self.assertEqual(a.scores('notice',['test']),{});self.assertFalse(a.ready);self.assertEqual(a.stats()['aiMode'],'fallback')
+ def test_clean_school_sources(self):
+  from collector import clean_school_sources
+  urls=['https://www.example.edu.it/','https://example.edu.it','https://bad.gov.it-www.example.it','https://example.edu.it/news','https://user:pass@example.org','http://example.org','https://x.example:81/']
+  rows=[dict(url=u,region='Lazio',province='Roma') for u in urls]
+  self.assertEqual([x['url'] for x in clean_school_sources(rows)],[urls[0],urls[3]])
+ def test_dedup_content_conservative(self):
+  from collector import deduplicate_content
+  rows=[dict(id='a',deadline='x',_content_key='same'),dict(id='b',deadline='x',_content_key='same'),dict(id='c',deadline='x',_content_key='other'),dict(id='d',deadline='x')]
+  out=deduplicate_content(rows)
+  self.assertEqual([r['id'] for r in out],['a','c','d']);self.assertTrue(all('_content_key' not in r for r in out))
+ def test_alt_evidence(self):
+  from collector import notice_evidence,alternate_title
+  self.assertTrue(notice_evidence('Ricerca urgente di insegnanti per supplenze'))
+  self.assertFalse(alternate_title('Esito della ricerca di docenti per supplenze'))
+  self.assertFalse(notice_evidence('Orario delle lezioni'))
+
 if __name__=='__main__':unittest.main()

@@ -5,10 +5,12 @@ from urllib.parse import urlsplit, urljoin, urldefrag, urlencode, parse_qs, urlu
 from urllib.robotparser import RobotFileParser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Lock
 import requests
 
 from bs4 import BeautifulSoup
 from pypdf import PdfReader
+from semantic_ai import AI
 
 UA='InterpelloGO/1.0 (public school notices; '+os.getenv('CRAWLER_CONTACT','contact via repository')+')'
 ROME=ZoneInfo('Europe/Rome')
@@ -18,8 +20,29 @@ EXCLUDE=re.compile(r'\b(?:esit[oi]|informativa privacy|privacy|decreto di (?:ass
 DISCOVER=re.compile(r'albo(?:\s|[-_])|bacheca|interpell[oi]|amministrazione trasparente|notizie|novità|avvisi',re.I)
 GENERIC=re.compile(r'^(?:(?:procedure|avvisi|raccolta|elenco|sezione|portale) (?:di |per )?)?interpell[oi](?:\s*\(ex mad\)| docenti| per supplenze)?$|^https?://|^entra in|raccolta di bandi|^informativa|^avviso importante\s*[-–]',re.I)
 
+# Explicit alternative formulations: semantic suggestions never replace these
+# verifiable text signals when accepting a document.
+ALT_NOTICE=re.compile(r'(?i)(?:ricerca|reclutament\w*|disponibilit[aà]|manifestazion\w* di interesse|copertura|selezion\w*|conferiment\w*)[^.!?]{0,100}(?:docent\w*|insegnant\w*|supplenz\w*)|(?:docent\w*|insegnant\w*|supplenz\w*)[^.!?]{0,80}(?:ricerca|reclutament\w*|disponibilit[aà]|posti vacanti)')
+
 def candidate_title(title):
     return len(title)>=12 and NOTICE.search(title) and not EXCLUDE.search(title) and not GENERIC.search(title)
+
+def alternate_title(title):
+    return len(title)>=12 and bool(ALT_NOTICE.search(title)) and not EXCLUDE.search(title) and not GENERIC.search(title) and not old_title(title)
+
+def notice_evidence(text):
+    return bool(NOTICE.search(text) or ALT_NOTICE.search(text))
+
+def eligible_title(title):
+    return candidate_title(title) or alternate_title(title)
+
+def semantic_rank(items,kind='notice'):
+    if not AI.ready:return items
+    # Keep every ordinary candidate; scores affect priority, not truth.
+    labels=[label[:700] for _,label in items]
+    scores=AI.scores(kind,labels)
+    if not scores:return items
+    return sorted(items,key=lambda pair: scores.get(pair[1][:700],(0.,-1.))[1],reverse=True)
 
 def current_year(now=None):
     now=now or datetime.now(ROME)
@@ -37,7 +60,15 @@ def public(url):
     return urldefrag(url)[0]
 
 class Client:
-    def __init__(self): self.robots={}; self.last={}; self.calls=0
+    # Shared for this process: avoid repeating forbidden robots requests from
+    # many different school sources; also pace cross-source requests per origin.
+    _robots={}; _robot_errors={}; _last={}; _locks={}; _guard=Lock()
+    def __init__(self):
+        self.robots=self._robots; self.last=self._last; self.calls=0
+    @classmethod
+    def origin_lock(cls,root):
+        with cls._guard:
+            return cls._locks.setdefault(root,Lock())
     def raw(self,url,maxbytes):
         for _ in range(4):
             url=public(url); origin=urlsplit(url).netloc
@@ -57,18 +88,26 @@ class Client:
         raise ValueError('Troppi redirect')
     def get(self,url,maxbytes=3_000_000):
         url=public(url); u=urlsplit(url); root=f'{u.scheme}://{u.netloc}'
-        if root not in self.robots:
-            raw,_=self.raw(root+'/robots.txt',250000); rp=RobotFileParser(); rp.parse(raw.decode('utf-8','replace').splitlines() if raw else []); self.robots[root]=rp
-        rp=self.robots[root]
-        if not rp.can_fetch('InterpelloGO',url): raise ValueError('robots.txt non consente')
-        delay=rp.crawl_delay('InterpelloGO') or rp.crawl_delay('*') or 1
-        if delay>15: raise ValueError('crawl-delay troppo alto per pilot')
-        time.sleep(max(0,delay-(time.monotonic()-self.last.get(u.netloc,0))))
-        data,final=self.raw(url,maxbytes)
-        # Do not parse content redirected to another origin; discover it explicitly next run instead.
-        if urlsplit(final).netloc!=u.netloc: raise ValueError('Redirect verso altro host: configurarlo esplicitamente')
-        if data is None: raise ValueError('404')
-        return data,final
+        with self.origin_lock(root):
+            if root in self._robot_errors:
+                raise ValueError('robots.txt non disponibile (cache del ciclo): '+self._robot_errors[root])
+            if root not in self.robots:
+                try:
+                    raw,_=self.raw(root+'/robots.txt',250000)
+                    rp=RobotFileParser(); rp.parse(raw.decode('utf-8','replace').splitlines() if raw else [])
+                    self.robots[root]=rp
+                except Exception as e:
+                    self._robot_errors[root]=str(e)[:160]
+                    raise
+            rp=self.robots[root]
+            if not rp.can_fetch('InterpelloGO',url): raise ValueError('robots.txt non consente')
+            delay=rp.crawl_delay('InterpelloGO') or rp.crawl_delay('*') or 1
+            if delay>15: raise ValueError('crawl-delay troppo alto per pilot')
+            time.sleep(max(0,delay-(time.monotonic()-self.last.get(u.netloc,0))))
+            data,final=self.raw(url,maxbytes)
+            if urlsplit(final).netloc!=u.netloc: raise ValueError('Redirect verso altro host: configurarlo esplicitamente')
+            if data is None: raise ValueError('404')
+            return data,final
 
 def clean(s):return ' '.join(s.split())
 def codes(s):
@@ -143,6 +182,8 @@ def qualify(src,url,title,text,explicit_codes='',published=''):
     else:notes.append('Scadenza non rilevata: verificare sul sito originale')
     if preventive:notes.append('Interpello preventivo: verificare validità e requisiti')
     r['description']=' · '.join(notes)[:700]
+    if len(text)>=300 and r['codes'] and day:
+        r['_content_key']=hashlib.sha256(('|'.join((src['region'].casefold(),src['province'].casefold(),r['codes'],day,clean(text).casefold()))).encode()).hexdigest()
     return r
 
 REGIONS = ('Abruzzo','Basilicata','Calabria','Campania','Emilia Romagna','Friuli Venezia Giulia','Lazio','Liguria','Lombardia','Marche','Molise','Piemonte','Puglia','Sardegna','Sicilia','Toscana','Trentino Alto Adige','Umbria',"Valle d'Aosta",'Veneto')
@@ -262,7 +303,7 @@ def national(src,client):
             raise ValueError(f'Tabella nazionale non riconosciuta: {len(soup.select("tr"))} righe, {len(links)} link documenti; {attempted} schede tentate')
     return rows[:1200]
 def parse_links(raw,url):
-    soup=BeautifulSoup(raw,'html.parser'); out=[]; discover=[]
+    soup=BeautifulSoup(raw,'html.parser'); out=[]; discover=[]; weak=[]; page_labels=[]; page_weak=[]
     for a in soup.select('a[href]'):
         link=urldefrag(urljoin(url,a['href']))[0]; title=clean(a.get_text(' ') or a.get('title',''))
         if not link.startswith('https://') or link==url:continue
@@ -275,8 +316,25 @@ def parse_links(raw,url):
             context=clean(tr.get_text(' '))
             if NOTICE.search(context) and not EXCLUDE.search(context): title=context[:450]
         if candidate_title(title) and not old_title(title):out.append((link,title))
-        elif DISCOVER.search(title) and (urlsplit(link).netloc==urlsplit(url).netloc or urlsplit(link).hostname in ['nuvola.madisoft.it','www.portaleargo.it','madinterpello.portaleargo.it','web.spaggiari.eu','trasparenza-pa.net']):discover.append(link)
-    return out, list(dict.fromkeys(discover))
+        elif DISCOVER.search(title) and (urlsplit(link).netloc==urlsplit(url).netloc or urlsplit(link).hostname in ['nuvola.madisoft.it','www.portaleargo.it','madinterpello.portaleargo.it','web.spaggiari.eu','trasparenza-pa.net']):
+            discover.append(link);page_labels.append((link,title+' '+urlsplit(link).path))
+        elif AI.ready and urlsplit(link).netloc==urlsplit(url).netloc:
+            if alternate_title(title) and len(weak)<80:weak.append((link,title))
+            elif len(title)>=8 and len(page_weak)<80 and re.search(r'(?i)personale|docent|reclut|pubblicazion|comunicazion|circolar|servizi|supplenz|lavoro',title+' '+urlsplit(link).path):
+                page_weak.append((link,title+' '+urlsplit(link).path))
+    if AI.ready:
+        # Thresholds are conservative pilot settings, not probabilities.
+        scored=AI.scores('notice',[t for _,t in weak])
+        extras=[(u,t) for u,t in semantic_rank(weak) if scored.get(t[:700],(0.,0.))[0]>=0.44 and scored.get(t[:700],(0.,0.))[1]>=0.035][:4]
+        out+=extras;AI.extras(len(extras))
+        page_scores=AI.scores('page',[t for _,t in page_labels+page_weak])
+        new_pages=[(u,t) for u,t in page_weak if page_scores.get(t[:700],(0.,0.))[0]>=0.48 and page_scores.get(t[:700],(0.,0.))[1]>=0.06]
+        page_rank=semantic_rank(page_labels+new_pages,'page')
+        # Preserve the known useful routes and allow at most two new semantic routes.
+        extra_urls={u for u,_ in semantic_rank(new_pages,'page')[:2]}
+        known=set(discover)
+        discover=[u for u,_ in page_rank if u in known or u in extra_urls]
+    return list(dict.fromkeys(out)), list(dict.fromkeys(discover))
 def pdf_text(raw):
     pdf=PdfReader(io.BytesIO(raw)); t=clean(' '.join(p.extract_text() or '' for p in list(pdf.pages)[:6]))[:25000]
     if len(t)>=60 or os.getenv('ENABLE_OCR')!='1' or not shutil.which('pdftoppm') or not shutil.which('tesseract'):return t
@@ -333,12 +391,21 @@ def office_documents(client, url, src):
             data,actual=client.get(link,8_000_000)
             if data.startswith(b'%PDF-'):result.append((actual,label,pdf_text(data)))
         except Exception as e:print('allegato ufficio non letto',link,str(e)[:100])
+    if not links:
+        text=clean(main.get_text(' '))[:16000]
+        heading=soup.select_one('h1') or main.select_one('h2')
+        label=clean(heading.get_text(' ')) if heading else ''
+        # Only a self-contained, individually titled notice, not an archive,
+        # list of multiple notices or redirect-only notice.
+        if eligible_title(label) and not old_title(label) and re.search(r'(?i)docent|supplenz',text):
+            if deadline_info(text)[0] and codes(label+' '+text):
+                result.append((final,label,text))
     return result
 
 def scan_office(src,client):
     raw,url=client.get(src['url']); found,_=parse_links(raw,url)
     rows=[]; seen=set(); documents=set()
-    for link,title in found:
+    for link,title in semantic_rank(found[:32]):
         if link in seen or len(seen)>=8:continue
         if urlsplit(link).netloc!=urlsplit(url).netloc:continue
         seen.add(link)
@@ -347,14 +414,19 @@ def scan_office(src,client):
         for doc,label,text in items:
             if doc in documents or len(documents)>=24:continue
             documents.add(doc)
-            if not NOTICE.search(text) or not re.search(r'(?i)docent|supplenz',text):continue
+            if not notice_evidence(text) or not re.search(r'(?i)docent|supplenz|insegnant',text):continue
             if EXCLUDE.search(label) or old_title(label) or not deadline_info(text)[0]:continue
             c=codes(label+' '+text)
             if not c:continue
             name=label if len(label)>8 and label.lower() not in ('download','scarica','documento') else ''
             headline='Interpello '+c+(' – '+name if name else '')
             r=qualify(src,doc,headline,text,c)
-            if r:rows.append(r)
+            if r:
+                if not candidate_title(title):
+                    assessment=AI.document_score(text)
+                    if assessment is not None and assessment[1]<-0.05:continue
+                    AI.accepted()
+                rows.append(r)
     print('Ufficio territoriale:',src['school'],len(seen),'articoli,',len(documents),'documenti,',len(rows),'avvisi')
     return rows
 
@@ -363,7 +435,7 @@ def scan(src):
     if src['kind']=='national':return national(src,client)
     if src['kind']=='office':return scan_office(src,client)
     raw,url=client.get(src['url']); found,more=parse_links(raw,url)
-    more.sort(key=lambda p: (not bool(re.search(r'interpell',p,re.I)),not bool(re.search(r'albo|bacheca',p,re.I))))
+    if not AI.ready:more.sort(key=lambda p: (not bool(re.search(r'interpell',p,re.I)),not bool(re.search(r'albo|bacheca',p,re.I))))
     for page in more[:3]:
         try:
             b,u=client.get(page); f,_=parse_links(b,u); found+=f
@@ -371,24 +443,59 @@ def scan(src):
     rows=[]; seen=set()
     # Specific notice links first, avoid spending the entire budget on portals or old links.
     found.sort(key=lambda x: (not bool(codes(x[1])), not bool(re.search(r'(?i)avviso|preventiv|supplenz',x[1]))))
+    found=semantic_rank(list(dict.fromkeys(found))[:60])
     for link,title in found:
         if link in seen or len(seen)>=12:continue
         seen.add(link)
-        if not candidate_title(title) or old_title(title):continue
+        if not eligible_title(title) or old_title(title):continue
         if re.search(r'/docente/form/inserisci/|/candidatura(?:/|$)',urlsplit(link).path,re.I):continue
         try:t=document_text(client,link)
         except Exception as e:print('documento non letto',link,str(e)[:100]);continue
-        if not NOTICE.search(t) or not re.search(r'(?i)docent|supplenz|candidatur|classe di concorso|reclutament',t):continue
+        if not notice_evidence(t) or not re.search(r'(?i)docent|insegnant|supplenz|candidatur|classe di concorso|reclutament',t):continue
+        extra=not candidate_title(title)
+        # For newly discovered alternative formulations, require explicit class
+        # and deadline evidence from the original text, and reject negative semantic matches.
+        if extra:
+            if not codes(title+' '+t) or not deadline_info(t)[0]:continue
+            assessment=AI.document_score(t)
+            if assessment is not None and assessment[1]<-0.05:continue
         pub=re.search(r'Pubblicazione avviso: (\d{2}/\d{2}/\d{4})',t)
         r=qualify(src,link,title,t,published=pub[1] if pub else '')
-        if r:rows.append(r)
+        if r:
+            rows.append(r)
+            if extra:AI.accepted()
     return rows
+
+def clean_school_sources(schools):
+    result={}
+    for r in schools:
+        try:
+            u=urlsplit(r.get('url','')); host=(u.hostname or '').lower()
+            if u.scheme!='https' or not host or u.username or u.password or u.port not in (443,None):continue
+            if not re.fullmatch(r'[a-z0-9.-]+',host) or '.' not in host or re.search(r'\.(?:it|org|com|net|eu)-www\.',host):continue
+            if not r.get('region') or not r.get('province'):continue
+            key=(host.removeprefix('www.'),u.path.rstrip('/'),u.query)
+            result.setdefault(key,r)
+        except (ValueError,TypeError):continue
+    return list(result.values())
+
+def deduplicate_content(rows):
+    # No semantic-only merging: two different jobs may have almost identical text.
+    seen=set(); result=[]
+    for r in sorted(rows,key=lambda x:(not bool(x.get('deadline')),x['id'])):
+        key=r.pop('_content_key',None)
+        if key and key in seen:continue
+        if key:seen.add(key)
+        result.append(r)
+    return result
 
 def source_list():
     with open('sources.csv',encoding='utf-8-sig',newline='') as f: base=list(csv.DictReader(f))
     p=Path('schools.csv')
     if p.exists():
-        with p.open(encoding='utf-8-sig',newline='') as f: schools=list(csv.DictReader(f))
+        with p.open(encoding='utf-8-sig',newline='') as f: raw_schools=list(csv.DictReader(f))
+        schools=clean_school_sources(raw_schools)
+        print('Anagrafica:',len(raw_schools),'righe,',len(schools),'URL distinti validi sintatticamente')
         # Rotate modest batches: one batch per scheduled half-hour.
         n=max(1,int(os.getenv('BATCH_SIZE','20'))); n=min(n,60)
         if schools:
@@ -398,6 +505,7 @@ def source_list():
 def main():
     api=os.getenv('SERVER_URL','').rstrip('/'); token=os.getenv('INGEST_TOKEN',''); dry=os.getenv('DRY_RUN')=='1'
     if not dry and (not api.startswith('https://') or not token):raise SystemExit('Configura SERVER_URL e INGEST_TOKEN')
+    AI.start()
     sources=source_list(); rows={}; ok=failed=0
     # Serialize same-host sources; modest concurrency across groups.
     groups={}
@@ -419,7 +527,7 @@ def main():
                         r['codes']=' '.join(sorted(set(prior['codes'].split()+r['codes'].split())))
                         if prior['deadline'] and not r['deadline']:r['deadline']=prior['deadline'];r['deadlineDay']=prior['deadlineDay']
                     rows[r['id']]=r
-    values=list(rows.values()); stats=dict(ok=ok,failed=failed,rows=len(values),configured=len(sources),qualityVersion=2,withDeadline=sum(bool(r['deadline']) for r in values),withCodes=sum(bool(r['codes']) for r in values),withDeadlineDay=sum(bool(r.get('deadlineDay')) for r in values));print(stats)
+    values=deduplicate_content(list(rows.values())); stats=dict(ok=ok,failed=failed,rows=len(values),configured=len(sources),qualityVersion=2,withDeadline=sum(bool(r['deadline']) for r in values),withCodes=sum(bool(r['codes']) for r in values),withDeadlineDay=sum(bool(r.get('deadlineDay')) for r in values));stats.update(AI.stats());stats['duplicatesRemoved']=len(rows)-len(values);print(stats)
     if not ok:raise SystemExit('Nessuna fonte consultata')
     if dry:return
     def post(path,body):

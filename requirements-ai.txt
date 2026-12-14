@@ -1,0 +1,4 @@
+# CPU PyTorch is installed separately using the official CPU wheel index.
+sentence-transformers>=3.4,<6
+transformers>=4.48,<5
+sentencepiece>=0.2,<1
