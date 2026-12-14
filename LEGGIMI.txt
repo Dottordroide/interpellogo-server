@@ -1,0 +1,35 @@
+INTERPELLOGO — AGGIORNAMENTO SERVER, REVISIONE 2
+Non sostituire wrangler.toml, non creare un nuovo database e non cambiare INGEST_TOKEN.
+
+1. Copiare collector.py, worker.js, sources.csv, import_mim.py e test_collector.py
+   nella cartella locale InterpelloGO_Server, sovrascrivendo quelli precedenti.
+   Se sources.csv era stato personalizzato, unire le fonti personali al nuovo file.
+2. In GitHub, caricare questi 5 file nella root del repository interpellogo-server,
+   mantenendo il workflow esistente e le variabili/segreti esistenti. Commit.
+3. In PowerShell, dalla cartella locale originale:
+   npx.cmd wrangler@4 deploy
+   Verificare che l'URL sia https://interpellogo.interpellogo.workers.dev.
+   Non occorre aggiornare schema.sql o ricreare il database.
+4. GitHub > Actions > Raccolta interpelli > Run workflow.
+   Verificare /health (stats.qualityVersion=2) e /notices (righe srv2_...).
+   I vecchi record rimangono nel database ma non sono restituiti dal nuovo Worker.
+   Durante il passaggio, l'archivio può risultare temporaneamente vuoto.
+5. Estendere le fonti: scaricare il CSV 2026/27 dal catalogo ufficiale MIM:
+   https://dati.istruzione.it/opendata/opendata/catalogo/elements1/leaf/?datasetId=DS0400SCUANAGRAFESTAT
+   Da PowerShell, con Python 3 installato, nella cartella originale del server:
+   py .\import_mim.py "C:\Users\Utente\Downloads\SCUANAGRAFESTAT20262720260901.csv"
+   (adattare il nome al file realmente scaricato). Caricare soltanto schools.csv
+   generato nella root GitHub, non il CSV originale. Verificare l'output.
+   Per limitarsi a Milano aggiungere Milano al comando.
+   BATCH_SIZE=20 esistente: 20 scuole importate per ciclo, oltre alle fonti fisse.
+   Aumentare gradualmente a 30/40/60 solo dopo test di durata e quote.
+
+Il server conserva l'API Android esistente. Nessuna modifica al progetto Android.
+La revisione contiene 16 fonti pilota (10 originali, 6 aggiunte), non tutte collaudate live.
+La copertura nazionale richiede importazione e rotazione delle scuole e connettori specifici.
+Rispetta robots.txt; nessun tentativo di aggirare 403, autenticazioni o CAPTCHA.
+I parser migliorati sono stati testati su fixture, non sul sito live; revoche e duplicati
+fra URL diversi non sono ancora gestiti in modo completo. Scadenze ignote da verificare.
+Il server non pubblica dati dei candidati, email inferite o testi completi dei PDF.
+Il client Android attuale legge fino a 2000 record, e le fonti dirette legacy rimangono attive.
+Test locali: python -m unittest -v (12 test), sintassi JS, query SQL SQLite.

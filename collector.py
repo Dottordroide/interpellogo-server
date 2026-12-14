@@ -1,20 +1,33 @@
 import csv, io, os, re, time, socket, ipaddress, hashlib, json, shutil, tempfile, subprocess
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
-from urllib.parse import urlsplit, urljoin, urldefrag
+from urllib.parse import urlsplit, urljoin, urldefrag, urlencode
 from urllib.robotparser import RobotFileParser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import requests
+
 from bs4 import BeautifulSoup
 from pypdf import PdfReader
 
 UA='InterpelloGO/1.0 (public school notices; '+os.getenv('CRAWLER_CONTACT','contact via repository')+')'
 ROME=ZoneInfo('Europe/Rome')
-CODE=re.compile(r'\b(?:[AB][- ]?0?\d{2}|[A-Z]{2}[0-9][A-Z0-9]|AAAA|EEEE|EEIL|EEEM|ADAA|ADEE|ADMM|ADSS|AD0J)\b',re.I)
-NOTICE=re.compile(r'\binterpell[oi]\b|avviso.{0,50}supplenz',re.I)
-EXCLUDE=re.compile(r'esit[oi]|graduatoria definitiva|rettifica graduatoria|annullamento|revoca|nomina avvenuta',re.I)
-DISCOVER=re.compile(r'albo(?:\s|[-_])|bacheca|interpell[oi]|amministrazione trasparente|notizie|novità',re.I)
+CODE=re.compile(r'(?<![A-Za-z0-9])(?:[AB]-?0?\d{2}|[AB][A-Z][0-9][A-Z0-9]|[AB][A-Z][0-9]{2}|AAAA|EEEE|EEIL|EEEM|ADAA|ADEE|ADMM|ADSS|AD0J|PPPP)(?![A-Za-z0-9])')
+NOTICE=re.compile(r'\binterpell[oi]\b|avviso.{0,80}supplenz',re.I)
+EXCLUDE=re.compile(r'\b(?:esit[oi]|informativa privacy|privacy|decreto di (?:assegnazione|individuazione|nomina)|decreto assegnazione|graduatoria definitiva|rettifica graduatoria|annullamento|revoca|nomina avvenuta|assegnazione incarico)\b',re.I)
+DISCOVER=re.compile(r'albo(?:\s|[-_])|bacheca|interpell[oi]|amministrazione trasparente|notizie|novità|avvisi',re.I)
+GENERIC=re.compile(r'^(?:(?:procedure|avvisi|raccolta|elenco|sezione|portale) (?:di |per )?)?interpell[oi](?:\s*\(ex mad\)| docenti| per supplenze)?$|^https?://|^entra in|raccolta di bandi|^informativa|^avviso importante\s*[-–]',re.I)
+
+def candidate_title(title):
+    return len(title)>=12 and NOTICE.search(title) and not EXCLUDE.search(title) and not GENERIC.search(title)
+
+def current_year(now=None):
+    now=now or datetime.now(ROME)
+    return now.year-(now.month<9)
+
+def old_title(title):
+    y=current_year(); years=re.findall(r'(?<!\d)(20\d{2})\s*[/–-]\s*(20\d{2}|\d{2})(?!\d)',title)
+    return bool(years) and all(int(a)<y for a,b in years)
 
 def public(url):
     u=urlsplit(url)
@@ -58,33 +71,108 @@ class Client:
         return data,final
 
 def clean(s):return ' '.join(s.split())
-def codes(s):return ' '.join(sorted({re.sub(r'^([AB])(\d{2})$',r'\g<1>0\2',re.sub(r'[^A-Z0-9]','',m.upper())) for m in CODE.findall(s)}))
-def deadline(s):
-    # only explicit label with date and time; ambiguous dates left blank
-    m=re.search(r'(?i)scadenza\s*[:–-]?\s*(\d{1,2})[/. -](\d{1,2})[/. -](20\d{2})\s+(?:ore\s*)?(\d{1,2})[:.](\d{2})',s)
-    if m:
-        d,mo,y,h,mi=map(int,m.groups())
-        try:return datetime(y,mo,d,h,mi).isoformat(timespec='minutes')
-        except ValueError:pass
-    return ''
+def codes(s):
+    # Match explicit uppercase codes; never normalize ordinary Italian "a 10 giorni".
+    found=set(CODE.findall(s))
+    for m in re.finditer(r'(?i)\b(?:classe(?: di concorso)?|c\.?d\.?c\.?|codice)\s*[:–-]?\s*([AB])\s*-?\s*(0?\d{2})\b',s):
+        found.add(m[1].upper()+m[2].zfill(3))
+    return ' '.join(sorted({re.sub(r'^([AB])(\d{2})$',r'\g<1>0\2',m.replace('-','')) for m in found}))
+
+MONTHS={m:i for i,m in enumerate('gennaio febbraio marzo aprile maggio giugno luglio agosto settembre ottobre novembre dicembre'.split(),1)}
+DATE=r'(?:\d{1,2}\s*[/.-]\s*\d{1,2}\s*[/.-]\s*20\d{2}|\d{1,2}\s+(?:'+ '|'.join(MONTHS)+r')\s+20\d{2})'
+HOUR=r'(?:[01]?\d|2[0-3])(?:[:.,][0-5]\d)?'
+
+def _date(s):
+    nums=re.findall(r'\d+',s)
+    if len(nums)==3: d,mo,y=map(int,nums)
+    else: d,y=map(int,nums); mo=next(v for k,v in MONTHS.items() if k in s.lower())
+    return datetime(y,mo,d)
+
+def deadline_info(text):
+    # Only explicit submission deadline labels; no contract-end dates or protocol dates.
+    patterns=[rf'(?i)\b(?:scadenza|termine per (?:la )?(?:presentazione|invio)(?: delle? (?:domande|candidature))?)\s*[:–-]?\s*(?:il |del giorno )?(?P<date>{DATE})(?!\d)(?:\s+(?:(?:alle |ore )(?P<h>{HOUR})|(?P<clock>[01]?\d[:.,][0-5]\d|2[0-3][:.,][0-5]\d))(?![\d/]))?',
+              rf'(?i)\bentro\s+(?:e non oltre\s+)?(?:le\s+)?ore\s+(?P<h>{HOUR})\s+(?:del(?:\s+giorno)?|di|il)\s+(?P<date>{DATE})',
+              rf'(?i)\bentro\s+(?:e non oltre\s+)?(?:il(?:\s+giorno)?|la data del)\s+(?P<date>{DATE})(?:\s*(?:alle |ore )(?P<h>{HOUR}))?']
+    # Ignore unrelated deadlines unless nearby language describes applications, or explicit label.
+    values=set()
+    for pat in patterns:
+        for m in re.finditer(pat,text):
+            nearby=text[max(0,m.start()-160):min(len(text),m.end()+80)]
+            if not re.match(r'(?i)scadenza|termine per',m.group()) and not re.search(r'(?i)candidatur|domand|disponibilit|istanza|presentazion',nearby):continue
+            if re.search(r'(?i)presa di servizio|accettazione', text[max(0,m.start()-35):m.start()]):continue
+            try:
+                d=_date(m['date']); h=m['h'] or m.groupdict().get('clock'); date=d.date().isoformat()
+                if h:
+                    parts=re.split(r'[:.,]',h); d=d.replace(hour=int(parts[0]),minute=int(parts[1]) if len(parts)>1 else 0)
+                    values.add((date,d.isoformat(timespec='minutes')))
+                else:values.add((date,''))
+            except (ValueError,StopIteration):pass
+    if not values:return '', ''
+    dates={d for d,t in values}; times={t for d,t in values if t}
+    if len(dates)!=1 or len(times)>1:return '', ''
+    return next(iter(dates)),next(iter(times),'')
+
+def deadline(s):return deadline_info(s)[1]
+
 def row(src,url,title,detail='',explicit_codes=''):
-    title=clean(title)[:450]; detail=clean(detail)
-    c=codes(title+' '+explicit_codes+' '+detail)
-    return dict(id='srv_'+hashlib.sha256((urldefrag(url)[0]+'|'+c).encode()).hexdigest()[:40],title=title,url=urldefrag(url)[0],region=src['region'],province=src['province'],codes=c,description=detail[:700],deadline=deadline(detail),sourceArea=src['school'])
+    title=clean(title)[:450]; c=codes(title+' '+explicit_codes)
+    return dict(id='srv2_'+hashlib.sha256(urldefrag(url)[0].encode()).hexdigest()[:40],title=title,url=urldefrag(url)[0],region=src['region'],province=src['province'],codes=c,description=clean(detail)[:700],deadline='',sourceArea=src['school'],qualityVersion=2)
+
+def qualify(src,url,title,text,explicit_codes='',published=''):
+    if old_title(title) or EXCLUDE.search(title):return None
+    if not text:return None
+    day,exact=deadline_info(text)
+    now=datetime.now(ROME)
+    if (exact and exact<=now.strftime('%Y-%m-%dT%H:%M')) or (day and day<now.date().isoformat()):return None
+    y=current_year(now)
+    recent=False
+    try:recent=0<=(now.date()-_date(published).date()).days<=30
+    except (ValueError,StopIteration,TypeError):pass
+    # Without a deadline, keep only current-year preventive notices or recent dated notices.
+    current=bool(re.search(rf'(?<!\d){y}\s*[/–-]\s*(?:{y+1}|{str(y+1)[-2:]})\b',title+' '+text[:2500]))
+    preventive=bool(re.search(r'(?i)interpell.{0,45}preventiv|preventiv.{0,45}interpell',title+' '+text[:500]))
+    if not day and not recent and not (current and preventive):return None
+    if len(text)<40 and not day:return None
+    r=row(src,url,title,'',explicit_codes or codes(title+' '+text))
+    r['deadline']=exact; r['deadlineDay']=day
+    # Keep only limited structured public metadata, not full PDF or candidate information.
+    notes=['Fonte: '+src['school']]
+    if r['codes']:notes.append('Classi rilevate: '+r['codes'])
+    if exact:notes.append('Scadenza rilevata: '+exact.replace('T',' '))
+    elif day:notes.append('Data di scadenza: '+day+' (orario non rilevato)')
+    else:notes.append('Scadenza non rilevata: verificare sul sito originale')
+    if preventive:notes.append('Interpello preventivo: verificare validità e requisiti')
+    r['description']=' · '.join(notes)[:700]
+    return r
+
 def national(src,client):
-    now=datetime.now(ROME); y=now.year-(now.month<9)
-    raw,url=client.get(src['url']+f'?as={y}%2F{y+1}&stato=tutti',5_000_000); soup=BeautifulSoup(raw,'html.parser'); rows=[]
+    y=current_year(); raw,url=client.get(src['url']+'?'+urlencode({'as':f'{y}/{y+1}','stato':'tutti'}),5_000_000); soup=BeautifulSoup(raw,'html.parser'); rows=[]; recognized=0
     for tr in soup.select('tr'):
-        cells=tr.find_all('td');
+        cells=tr.find_all('td',recursive=False)
         if len(cells)<7:continue
-        a=cells[-1].find('a',href=True)
+        a=tr.select_one('a[href*="nazionale_documenti.php"]') or cells[-1].find('a',href=True)
         if not a:continue
         link=urljoin(url,a['href']); school,code,detail=[clean(cells[i].get_text(' ')) for i in [3,4,5]]
-        if not link.startswith('https://'):continue
-        r=row(dict(region=clean(cells[1].get_text(' ')),province=clean(cells[2].get_text(' ')),school=school),link,school+' – '+code,detail,code)
-        if r['deadline'] and r['deadline']<datetime.now(ROME).strftime('%Y-%m-%dT%H:%M'):continue
-        rows.append(r)
-    if not rows: raise ValueError('Tabella nazionale non riconosciuta o vuota')
+        if not link.startswith('https://') or not school or not codes(code):continue
+        if not re.fullmatch(r'(?i)Abruzzo|Basilicata|Calabria|Campania|Emilia[- ]Romagna|Friuli[- ]Venezia[- ]Giulia|Lazio|Liguria|Lombardia|Marche|Molise|Piemonte|Puglia|Sardegna|Sicilia|Toscana|Trentino[- ]Alto Adige|Umbria|Valle d[’\']Aosta|Veneto',clean(cells[1].get_text(' '))):continue
+        recognized+=1
+        if EXCLUDE.search(clean(tr.get_text(' '))[:150]):continue
+        r=qualify(dict(region=clean(cells[1].get_text(' ')),province=clean(cells[2].get_text(' ')),school=school),link,school+' – '+code,detail,code,clean(cells[0].get_text(' ')))
+        if r:rows.append(r)
+    # Alternative markup with explicit header labels (rather than assuming indexes).
+    if not recognized:
+        for table in soup.select('table'):
+            headers=[clean(h.get_text(' ')).lower() for h in table.select('thead th') or table.select('tr th')]
+            def idx(*names):return next((i for i,h in enumerate(headers) if any(n in h for n in names)),None)
+            ri,pi,si,ci,di=idx('regione'),idx('provincia'),idx('scuola','istituto'),idx('classe','cdc','codice'),idx('descrizione','dettaglio','oggetto','sintesi','avviso')
+            if None in (ri,pi,si,ci,di):continue
+            for tr in table.select('tr'):
+                cells=tr.find_all('td',recursive=False); a=tr.select_one('a[href*="nazionale_documenti.php"]')
+                if not a or len(cells)<=max(ri,pi,si,ci,di):continue
+                vals=[clean(c.get_text(' ')) for c in cells]; recognized+=1
+                r=qualify(dict(region=vals[ri],province=vals[pi],school=vals[si]),urljoin(url,a['href']),vals[si]+' – '+vals[ci],clean(tr.get_text(' ')),vals[ci])
+                if r:rows.append(r)
+    if not recognized:raise ValueError(f'Tabella nazionale non riconosciuta: {len(soup.select("tr"))} righe, {len(soup.select("a[href*=nazionale_documenti.php]"))} link documenti')
     return rows[:1200]
 def parse_links(raw,url):
     soup=BeautifulSoup(raw,'html.parser'); out=[]; discover=[]
@@ -96,7 +184,7 @@ def parse_links(raw,url):
         if tr is not None and (len(title)<12 or title.lower() in ('dettaglio','visualizza','documento','scarica')):
             context=clean(tr.get_text(' '))
             if NOTICE.search(context) and not EXCLUDE.search(context): title=context[:450]
-        if NOTICE.search(title) and len(title)>=12 and not EXCLUDE.search(title) and not re.fullmatch(r'(?:procedure di |avvisi di )?interpell[oi](?: docenti| per supplenze)?',title,re.I):out.append((link,title))
+        if candidate_title(title) and not old_title(title):out.append((link,title))
         elif DISCOVER.search(title) and (urlsplit(link).netloc==urlsplit(url).netloc or urlsplit(link).hostname in ['nuvola.madisoft.it','www.portaleargo.it','madinterpello.portaleargo.it','web.spaggiari.eu','trasparenza-pa.net']):discover.append(link)
     return out, list(dict.fromkeys(discover))
 def pdf_text(raw):
@@ -119,35 +207,46 @@ def document_text(client,url):
         return pdf_text(raw)
     soup=BeautifulSoup(raw,'html.parser')
     for el in soup.select('script,style,nav,header,footer,aside,form'):el.decompose()
-    main=soup.select_one('article,main,.entry-content,#content') or soup
+    main=soup.select_one('.entry-content,.wp-block-post-content,article,main,#content') or soup
     t=clean(main.get_text(' '))[:16000]
+    publication=soup.select_one('meta[property="article:published_time"], time[datetime]')
+    if publication:
+        value=publication.get('content') or publication.get('datetime','')
+        try:t+=' Pubblicazione avviso: '+datetime.fromisoformat(value.replace('Z','+00:00')).strftime('%d/%m/%Y')
+        except ValueError:pass
     # only follow unambiguous linked notice PDFs, not forms or attachments in bulk
-    links=[urljoin(final,a['href']) for a in main.select('a[href]') if re.search(r'\.pdf(?:\?|$)',a['href'],re.I) and NOTICE.search(a.get_text(' ') or a['href']) and not re.search(r'modulo|fac.simile|domanda',a.get_text(' '),re.I)]
-    if len(set(links))==1:
+    links=[urljoin(final,a['href']) for a in main.select('a[href]') if re.search(r'\.pdf(?:\?|$)',a['href'],re.I) and not re.search(r'modulo|fac.simile|modello|allegato [ab]\b|domanda',a.get_text(' ')+' '+a['href'],re.I)]
+    unique=list(dict.fromkeys(links)); primary=[l for l in unique if NOTICE.search(l)]
+    for link in (primary[:2] if primary else unique if len(unique)==1 else []):
         try:
-            b,_=client.get(links[0],8_000_000)
+            b,_=client.get(link,8_000_000)
             if b.startswith(b'%PDF-'):t+=' '+pdf_text(b)[:16000]
-        except Exception:pass
+        except Exception as e: print('allegato non letto',link,str(e)[:100])
     return t
 
 def scan(src):
     client=Client()
     if src['kind']=='national':return national(src,client)
     raw,url=client.get(src['url']); found,more=parse_links(raw,url)
-    for page in more[:2]:
+    more.sort(key=lambda p: (not bool(re.search(r'interpell',p,re.I)),not bool(re.search(r'albo|bacheca',p,re.I))))
+    for page in more[:3]:
         try:
             b,u=client.get(page); f,_=parse_links(b,u); found+=f
         except Exception as e: print('pagina non letta',page,str(e)[:100])
     rows=[]; seen=set()
+    # Specific notice links first, avoid spending the entire budget on portals or old links.
+    found.sort(key=lambda x: (not bool(codes(x[1])), not bool(re.search(r'(?i)avviso|preventiv|supplenz',x[1]))))
     for link,title in found:
-        if link in seen or len(seen)>=8:continue
-        seen.add(link); t=''
+        if link in seen or len(seen)>=12:continue
+        seen.add(link)
+        if not candidate_title(title) or old_title(title):continue
+        if re.search(r'/docente/form/inserisci/|/candidatura(?:/|$)',urlsplit(link).path,re.I):continue
         try:t=document_text(client,link)
-        except Exception as e:print('documento non letto',link,str(e)[:100])
-        # Do not store full PDF or candidate personal data. Extract only codes/date; no email.
-        r=row(src,link,title,'',codes(t));r['deadline']=deadline(t)
-        if r['deadline'] and r['deadline']<datetime.now(ROME).strftime('%Y-%m-%dT%H:%M'):continue
-        rows.append(r)
+        except Exception as e:print('documento non letto',link,str(e)[:100]);continue
+        if not NOTICE.search(t) or not re.search(r'(?i)docent|supplenz|candidatur|classe di concorso|reclutament',t):continue
+        pub=re.search(r'Pubblicazione avviso: (\d{2}/\d{2}/\d{4})',t)
+        r=qualify(src,link,title,t,published=pub[1] if pub else '')
+        if r:rows.append(r)
     return rows
 
 def source_list():
@@ -178,8 +277,14 @@ def main():
         for result in pool.map(group,groups.values()):
             for s,rr,e in result:
                 if e:failed+=1; print('FAIL',s['url'],e[:180]);continue
-                ok+=1; print('OK',s['url'],len(rr));rows.update({r['id']:r for r in rr})
-    values=list(rows.values()); stats=dict(ok=ok,failed=failed,rows=len(values),configured=len(sources));print(stats)
+                ok+=1; print('OK',s['url'],len(rr))
+                for r in rr:
+                    prior=rows.get(r['id']);
+                    if prior:
+                        r['codes']=' '.join(sorted(set(prior['codes'].split()+r['codes'].split())))
+                        if prior['deadline'] and not r['deadline']:r['deadline']=prior['deadline'];r['deadlineDay']=prior['deadlineDay']
+                    rows[r['id']]=r
+    values=list(rows.values()); stats=dict(ok=ok,failed=failed,rows=len(values),configured=len(sources),qualityVersion=2,withDeadline=sum(bool(r['deadline']) for r in values),withCodes=sum(bool(r['codes']) for r in values));print(stats)
     if not ok:raise SystemExit('Nessuna fonte consultata')
     if dry:return
     def post(path,body):
