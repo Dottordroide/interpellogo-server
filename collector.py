@@ -44,6 +44,24 @@ def semantic_rank(items,kind='notice'):
     if not scores:return items
     return sorted(items,key=lambda pair: scores.get(pair[1][:700],(0.,-1.))[1],reverse=True)
 
+def candidate_queue(items, ordinary_limit, extra_limit):
+    unique={}
+    for link,title in items:
+        previous=unique.get(link)
+        if previous is None or (candidate_title(title) and not candidate_title(previous)):
+            unique[link]=title
+    ordinary=[]; extra=[]
+    for link,title in unique.items():
+        if old_title(title):continue
+        if candidate_title(title):ordinary.append((link,title))
+        elif alternate_title(title):extra.append((link,title))
+    # Keep baseline ordering and budget. AI can rank the additional candidates,
+    # never displace ordinary candidates already eligible in the baseline.
+    return ordinary[:ordinary_limit]+semantic_rank(extra)[:extra_limit]
+
+def discovery_priority(url):
+    return (not bool(re.search(r'interpell',url,re.I)),not bool(re.search(r'albo|bacheca',url,re.I)))
+
 def current_year(now=None):
     now=now or datetime.now(ROME)
     return now.year-(now.month<9)
@@ -231,7 +249,7 @@ def national_detail(raw, url, published=''):
     return r,True
 
 def national_details(soup,url,client):
-    links={}
+    links={}; expired_links={}; seen_links=set()
     for a in soup.select('a[href*="nazionale_documenti.php"]'):
         link=urljoin(url,a['href']); u=urlsplit(link); q=parse_qs(u.query)
         if u.scheme!='https' or u.netloc!=urlsplit(url).netloc or not q.get('k') or 'file' in q:continue
@@ -246,10 +264,15 @@ def national_details(soup,url,client):
         day,exact=deadline_info(ctx)
         now=datetime.now(ROME)
         expired=(exact and exact<=now.strftime('%Y-%m-%dT%H:%M')) or (day and day<now.date().isoformat())
-        if expired:continue
+        seen_links.add(link)
+        if expired:
+            expired_links[link]=(2,pub)
+            continue
         priority=0 if day or re.search(r'(?i)(?<!non )\battivo\b',ctx) else 1
         links[link]=(priority,pub)
-    if not links:return [],0,0
+    # If duplicate anchors disagree, prefer checking the non-expired context.
+    expired_links={u:v for u,v in expired_links.items() if u not in links}
+    if not seen_links:return [],0,0
     urgent=[u for u,v in links.items() if v[0]==0]; rest=[u for u,v in links.items() if v[0]==1]
     # Bounded batches; rotate both queues so older entries do not starve.
     def rotate(items,n):
@@ -257,15 +280,21 @@ def national_details(soup,url,client):
         start=(int(time.time()//1800)*n)%len(items)
         return (items+items)[start:start+min(n,len(items))]
     chosen=rotate(urgent,30)+rotate(rest,40-min(30,len(urgent)))
-    rows=[]; recognized=0
+    # Audit at most two apparently expired cards per cycle to detect bad context.
+    audit=rotate(list(expired_links),2)
+    chosen+=audit
+    rows=[]; recognized=0; audit_recognized=0; audit_active=0
     for link in chosen:
         try:
             raw,final=client.get(link,2_000_000)
             if urlsplit(final).netloc!=urlsplit(url).netloc:continue
-            r,known=national_detail(raw,final,links[link][1]);recognized+=int(known)
+            r,known=national_detail(raw,final,(links.get(link) or expired_links[link])[1]);recognized+=int(known)
+            if link in expired_links:
+                audit_recognized+=int(known)
+                audit_active+=int(r is not None)
             if r:rows.append(r)
         except Exception as e:print('scheda nazionale non letta',link,str(e)[:120])
-    print(f'Nazionale fallback: {len(links)} link candidati, {len(chosen)} richiesti, {recognized} schede riconosciute, {len(rows)} avvisi')
+    print(f'Nazionale fallback: {len(seen_links)} schede distinte, {len(links)} candidati, {len(expired_links)} apparentemente scaduti, {len(chosen)} richiesti, {recognized} schede riconosciute, {len(rows)} avvisi; audit scaduti: {audit_recognized}/{len(audit)}, attivi recuperati: {audit_active}')
     return rows,recognized,len(chosen)
 
 def national(src,client):
@@ -329,11 +358,11 @@ def parse_links(raw,url):
         out+=extras;AI.extras(len(extras))
         page_scores=AI.scores('page',[t for _,t in page_labels+page_weak])
         new_pages=[(u,t) for u,t in page_weak if page_scores.get(t[:700],(0.,0.))[0]>=0.48 and page_scores.get(t[:700],(0.,0.))[1]>=0.06]
-        page_rank=semantic_rank(page_labels+new_pages,'page')
-        # Preserve the known useful routes and allow at most two new semantic routes.
-        extra_urls={u for u,_ in semantic_rank(new_pages,'page')[:2]}
-        known=set(discover)
-        discover=[u for u,_ in page_rank if u in known or u in extra_urls]
+        # Keep the explicit routes first, in their original deterministic priority.
+        known=list(dict.fromkeys(discover))
+        known.sort(key=discovery_priority)
+        extra_urls=[u for u,_ in semantic_rank(new_pages,'page') if u not in known]
+        discover=known[:3]+list(dict.fromkeys(extra_urls))[:1]
     return list(dict.fromkeys(out)), list(dict.fromkeys(discover))
 def pdf_text(raw):
     pdf=PdfReader(io.BytesIO(raw)); t=clean(' '.join(p.extract_text() or '' for p in list(pdf.pages)[:6]))[:25000]
@@ -404,16 +433,17 @@ def office_documents(client, url, src):
 
 def scan_office(src,client):
     raw,url=client.get(src['url']); found,_=parse_links(raw,url)
-    rows=[]; seen=set(); documents=set()
-    for link,title in semantic_rank(found[:32]):
-        if link in seen or len(seen)>=8:continue
-        if urlsplit(link).netloc!=urlsplit(url).netloc:continue
+    rows=[]; seen=set(); documents=set(); doc_counts={False:0,True:0}
+    local=[(u,t) for u,t in found if urlsplit(u).netloc==urlsplit(url).netloc]
+    for link,title in candidate_queue(local,8,2):
+        if link in seen:continue
         seen.add(link)
         try:items=office_documents(client,link,src)
         except Exception as e:print('avviso ufficio non letto',link,str(e)[:100]);continue
+        extra=not candidate_title(title)
         for doc,label,text in items:
-            if doc in documents or len(documents)>=24:continue
-            documents.add(doc)
+            if doc in documents or doc_counts[extra]>=(6 if extra else 24):continue
+            documents.add(doc);doc_counts[extra]+=1
             if not notice_evidence(text) or not re.search(r'(?i)docent|supplenz|insegnant',text):continue
             if EXCLUDE.search(label) or old_title(label) or not deadline_info(text)[0]:continue
             c=codes(label+' '+text)
@@ -424,7 +454,7 @@ def scan_office(src,client):
             if r:
                 if not candidate_title(title):
                     assessment=AI.document_score(text)
-                    if assessment is not None and assessment[1]<-0.05:continue
+                    # Semantic scores are diagnostic; explicit source evidence decides.
                     AI.accepted()
                 rows.append(r)
     print('Ufficio territoriale:',src['school'],len(seen),'articoli,',len(documents),'documenti,',len(rows),'avvisi')
@@ -435,17 +465,17 @@ def scan(src):
     if src['kind']=='national':return national(src,client)
     if src['kind']=='office':return scan_office(src,client)
     raw,url=client.get(src['url']); found,more=parse_links(raw,url)
-    if not AI.ready:more.sort(key=lambda p: (not bool(re.search(r'interpell',p,re.I)),not bool(re.search(r'albo|bacheca',p,re.I))))
-    for page in more[:3]:
+    if not AI.ready:more.sort(key=discovery_priority)
+    for page in more[:4 if AI.ready else 3]:
         try:
             b,u=client.get(page); f,_=parse_links(b,u); found+=f
         except Exception as e: print('pagina non letta',page,str(e)[:100])
     rows=[]; seen=set()
     # Specific notice links first, avoid spending the entire budget on portals or old links.
     found.sort(key=lambda x: (not bool(codes(x[1])), not bool(re.search(r'(?i)avviso|preventiv|supplenz',x[1]))))
-    found=semantic_rank(list(dict.fromkeys(found))[:60])
+    found=candidate_queue(found,12,4)
     for link,title in found:
-        if link in seen or len(seen)>=12:continue
+        if link in seen:continue
         seen.add(link)
         if not eligible_title(title) or old_title(title):continue
         if re.search(r'/docente/form/inserisci/|/candidatura(?:/|$)',urlsplit(link).path,re.I):continue
@@ -458,7 +488,7 @@ def scan(src):
         if extra:
             if not codes(title+' '+t) or not deadline_info(t)[0]:continue
             assessment=AI.document_score(t)
-            if assessment is not None and assessment[1]<-0.05:continue
+            # Do not veto an otherwise qualified notice solely on semantic similarity.
         pub=re.search(r'Pubblicazione avviso: (\d{2}/\d{2}/\d{4})',t)
         r=qualify(src,link,title,t,published=pub[1] if pub else '')
         if r:

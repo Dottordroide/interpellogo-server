@@ -218,4 +218,38 @@ class SemanticTest(unittest.TestCase):
   self.assertFalse(alternate_title('Esito della ricerca di docenti per supplenze'))
   self.assertFalse(notice_evidence('Orario delle lezioni'))
 
+class HybridRegressionTest(unittest.TestCase):
+ def test_ai_cannot_displace_baseline(self):
+  from collector import candidate_queue
+  from unittest.mock import patch
+  ordinary=[(f'https://school.example/{i}',f'Interpello A045 avviso {i}') for i in range(10)]
+  extra=[('https://school.example/extra','Ricerca urgente di insegnanti per supplenze')]
+  with patch('collector.semantic_rank',side_effect=lambda xs:list(reversed(xs))):
+   self.assertEqual(candidate_queue(extra+ordinary,8,2),ordinary[:8]+extra)
+ def test_expired_index_audit(self):
+  class Mock:
+   calls=[]
+   def get(self,url,*args):
+    self.calls.append(url)
+    if 'nazionali.php' in url:return b'<main><div>Scadenza: 20/12/2020 <a href="nazionale_documenti.php?k=demo">Vai</a></div></main>',url
+    return NationalCardTest().detail(status='SCADUTO',date='20/12/2020 ore 10:30'),url
+  client=Mock()
+  self.assertEqual(national({'url':'https://example.org/nazionali.php'},client),[])
+  self.assertEqual(len(client.calls),2)
+ def test_index_date_audit_recovers_active_detail(self):
+  class Mock:
+   def get(self,url,*args):
+    if 'nazionali.php' in url:return b'<main><div>Scadenza: 20/12/2020 <a href="nazionale_documenti.php?k=demo">Vai</a></div></main>',url
+    return NationalCardTest().detail(),url
+  self.assertEqual(len(national({'url':'https://example.org/nazionali.php'},Mock())),1)
+ def test_explicit_pages_keep_priority(self):
+  from unittest.mock import patch
+  class Fake:
+   ready=True
+   def scores(self,kind,texts):return {t[:700]:(0.85,0.3) for t in texts}
+   def extras(self,n):pass
+  html=b'<a href="/servizi">Servizi personale docente</a><a href="/news">Novita e notizie</a><a href="/albo">Albo online</a><a href="/interpelli">Interpelli</a>'
+  with patch('collector.AI',Fake()):_,pages=parse_links(html,'https://school.example/')
+  self.assertEqual(pages,['https://school.example/interpelli','https://school.example/albo','https://school.example/news','https://school.example/servizi'])
+
 if __name__=='__main__':unittest.main()
