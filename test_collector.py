@@ -68,4 +68,30 @@ class NationalRegressionTest(unittest.TestCase):
   class Mock:
    def get(self,*args):return b'<table><tr><td>12/12/2026</td><td>Lombardia</td><td>Milano</td><td>IC Demo</td><td>A047</td><td>Supplenza</td><td>Scadenza: 20/12/2099 10:30 <a href="nazionale_documenti.php?k=demo">Vai</a></td></tr></table>',args[0]
   r=national({'url':'https://example.org/nazionali.php'},Mock());self.assertEqual(r[0]['deadline'],'2099-12-20T10:30')
+class NationalCardTest(unittest.TestCase):
+ def detail(self,status='ATTIVO',date='20/12/2099 ore 10:30'):
+  return f'<main><h1>A047 – Matematica applicata</h1><p><span>Istituto Demo</span> · <span>Milano</span> · <span>Lombardia</span></p><h2>Documenti dell’interpello</h2><span>{status}</span><div>Disponibilità</div><p>18 ore fino al 30/06/2099</p><div>Scadenza candidature</div><p>{date}</p></main>'.encode()
+ def test_card_layout(self):
+  from collector import national_detail
+  r,known=national_detail(self.detail(),'https://example.org/nazionale_documenti.php?k=demo')
+  self.assertTrue(known);self.assertEqual(r['codes'],'A047');self.assertEqual(r['province'],'Milano');self.assertEqual(r['sourceArea'],'Istituto Demo');self.assertEqual(r['deadline'],'2099-12-20T10:30')
+ def test_closed_card(self):
+  from collector import national_detail
+  for status in ('SCADUTO','REVOCATO','NON ATTIVO'):
+   self.assertEqual(national_detail(self.detail(status),'https://example.org/nazionale_documenti.php?k=demo'),(None,True))
+  self.assertEqual(national_detail(self.detail(date='20/12/2020 ore 10:30'),'https://example.org/nazionale_documenti.php?k=demo'),(None,True))
+ def test_fallback_dedup_and_no_pdf(self):
+  detail=self.detail()
+  class Mock:
+   calls=[]
+   def get(self,url,*args):
+    self.calls.append(url)
+    if 'nazionali.php' in url:return b'<div><a href="nazionale_documenti.php?k=demo">Vai</a><a href="nazionale_documenti.php?k=demo">Vai</a><a href="nazionale_documenti.php?file=x.pdf&amp;k=demo">PDF</a></div>',url
+    return detail,url
+  client=Mock();r=national({'url':'https://example.org/nazionali.php'},client)
+  self.assertEqual(len(client.calls),2);self.assertEqual(len(r),1);self.assertEqual(r[0]['region'],'Lombardia')
+ def test_unknown_location(self):
+  from collector import national_detail
+  self.assertEqual(national_detail(b'<h1>A045</h1><p>Scadenza candidature 20/12/2099</p>','https://example.org/nazionale_documenti.php?k=demo'),(None,False))
+
 if __name__=='__main__':unittest.main()

@@ -1,7 +1,7 @@
 import csv, io, os, re, time, socket, ipaddress, hashlib, json, shutil, tempfile, subprocess
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
-from urllib.parse import urlsplit, urljoin, urldefrag, urlencode
+from urllib.parse import urlsplit, urljoin, urldefrag, urlencode, parse_qs, urlunsplit
 from urllib.robotparser import RobotFileParser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -145,6 +145,88 @@ def qualify(src,url,title,text,explicit_codes='',published=''):
     r['description']=' · '.join(notes)[:700]
     return r
 
+REGIONS = ('Abruzzo','Basilicata','Calabria','Campania','Emilia Romagna','Friuli Venezia Giulia','Lazio','Liguria','Lombardia','Marche','Molise','Piemonte','Puglia','Sardegna','Sicilia','Toscana','Trentino Alto Adige',"Valle d'Aosta",'Veneto')
+def region_name(value):
+    norm=lambda x: re.sub(r"[^a-z]",'',x.lower())
+    return next((r for r in REGIONS if norm(r)==norm(value)), '')
+
+def national_detail(raw, url, published=''):
+    soup=BeautifulSoup(raw,'html.parser')
+    for tag in soup.select('script,style,nav,footer,aside'):tag.decompose()
+    h=soup.find('h1')
+    if not h:return None,False
+    title=clean(h.get_text(' '))
+    if not codes(title) or EXCLUDE.search(title):return None,False
+    # The detail page exposes school · province · region immediately after the heading.
+    after=[]
+    for t in h.next_elements:
+        if isinstance(t,str) and t.strip() and h not in t.parents:
+            part=clean(t)
+            if re.search(r'(?i)documenti dell[’\']interpello|^disponibilit[aà]$|^scadenza candidature$',part):break
+            after.append(part)
+            if len(after)>=18:break
+    school=province=region=''
+    for i in range(len(after)):
+        for j in range(i+1,min(len(after),i+8)+1):
+            parts=[clean(x) for x in re.split(r'[·•]', ' '.join(after[i:j]))]
+            if len(parts)==3 and all(parts) and region_name(parts[-1]):
+                school,province,region=parts[0],parts[1],region_name(parts[-1]);break
+        if region:break
+    if not region:return None,False
+    text=clean(soup.get_text(' '))
+    status={clean(x).upper() for x in soup.stripped_strings}
+    if status.intersection({'SCADUTO','REVOCATO','ANNULLATO','CHIUSO','NON ATTIVO','ARCHIVIATO'}):return None,True
+    if re.search(r'(?i)\b(?:interpello|avviso) (?:revocato|annullato)\b',text):return None,True
+    # Prefer the explicitly labelled deadline, not the dates of the contract or service.
+    match=re.search(rf'(?i)scadenza\s+candidature\s*[:–-]?\s*(?P<date>{DATE})(?!\d)(?:\s*(?:ore\s*|alle\s*)?(?P<h>[01]?\d[:.,][0-5]\d|2[0-3][:.,][0-5]\d))?',text)
+    if match:
+        deadline_text='Scadenza: '+match['date']+(' ore '+match['h'] if match['h'] else '')
+        # Only the official deadline is passed to the generic filter to avoid conflicting dates.
+        text=deadline_text+' '+('Interpello preventivo ' if re.search(r'(?i)interpello preventivo',text) else '')
+    elif 'ATTIVO' not in status:
+        return None,True
+    # Without a clear deadline, keep the same conservative rules as other sources.
+    r=qualify(dict(region=region,province=province,school=school),url,school+' – '+title,text,codes(title),published)
+    return r,True
+
+def national_details(soup,url,client):
+    links={}
+    for a in soup.select('a[href*="nazionale_documenti.php"]'):
+        link=urljoin(url,a['href']); u=urlsplit(link); q=parse_qs(u.query)
+        if u.scheme!='https' or u.netloc!=urlsplit(url).netloc or not q.get('k') or 'file' in q:continue
+        link=urlunsplit((u.scheme,u.netloc,u.path,urlencode({'k':q['k'][0]}),''))
+        ctx=''
+        for parent in a.parents:
+            if parent.name in ('html','body','[document]'):break
+            if len(parent.select('a[href*="nazionale_documenti.php"]'))>1:break
+            ctx=clean(parent.get_text(' '))
+            if len(ctx)>4000:break
+        dates=re.findall(DATE,ctx,re.I); pub=dates[0] if dates and re.match(DATE,ctx,re.I) else ''
+        day,exact=deadline_info(ctx)
+        now=datetime.now(ROME)
+        expired=(exact and exact<=now.strftime('%Y-%m-%dT%H:%M')) or (day and day<now.date().isoformat())
+        if expired:continue
+        priority=0 if day or re.search(r'(?i)(?<!non )\battivo\b',ctx) else 1
+        links[link]=(priority,pub)
+    if not links:return [],0,0
+    urgent=[u for u,v in links.items() if v[0]==0]; rest=[u for u,v in links.items() if v[0]==1]
+    # Bounded batches; rotate both queues so older entries do not starve.
+    def rotate(items,n):
+        if not items:return []
+        start=(int(time.time()//1800)*n)%len(items)
+        return (items+items)[start:start+min(n,len(items))]
+    chosen=rotate(urgent,30)+rotate(rest,40-min(30,len(urgent)))
+    rows=[]; recognized=0
+    for link in chosen:
+        try:
+            raw,final=client.get(link,2_000_000)
+            if urlsplit(final).netloc!=urlsplit(url).netloc:continue
+            r,known=national_detail(raw,final,links[link][1]);recognized+=int(known)
+            if r:rows.append(r)
+        except Exception as e:print('scheda nazionale non letta',link,str(e)[:120])
+    print(f'Nazionale fallback: {len(links)} link candidati, {len(chosen)} richiesti, {recognized} schede riconosciute, {len(rows)} avvisi')
+    return rows,recognized,len(chosen)
+
 def national(src,client):
     y=current_year(); raw,url=client.get(src['url']+'?'+urlencode({'as':f'{y}/{y+1}','stato':'tutti'}),5_000_000); soup=BeautifulSoup(raw,'html.parser'); rows=[]; recognized=0
     for tr in soup.select('tr'):
@@ -175,7 +257,9 @@ def national(src,client):
                 if r:rows.append(r)
     if not recognized:
         links=soup.select('a[href*="nazionale_documenti.php"]')
-        raise ValueError(f'Tabella nazionale non riconosciuta: {len(soup.select("tr"))} righe, {len(links)} link documenti')
+        rows,recognized,attempted=national_details(soup,url,client)
+        if not recognized:
+            raise ValueError(f'Tabella nazionale non riconosciuta: {len(soup.select("tr"))} righe, {len(links)} link documenti; {attempted} schede tentate')
     return rows[:1200]
 def parse_links(raw,url):
     soup=BeautifulSoup(raw,'html.parser'); out=[]; discover=[]
