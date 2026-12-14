@@ -94,4 +94,20 @@ class NationalCardTest(unittest.TestCase):
   from collector import national_detail
   self.assertEqual(national_detail(b'<h1>A045</h1><p>Scadenza candidature 20/12/2099</p>','https://example.org/nazionale_documenti.php?k=demo'),(None,False))
 
+class OfficeTest(unittest.TestCase):
+ def test_split_office_documents(self):
+  from collector import scan_office
+  from unittest.mock import patch
+  class Mock:
+   def get(self,url,*args):
+    if url.endswith('/list'):return b'<a href="/article">Interpelli personale docente A045 A047</a>',url
+    if url.endswith('/article'):return b'<article><a href="/one.pdf">Istituto Uno</a><a href="/two.pdf">Istituto Due</a><a href="/manuale.pdf">Manuale</a></article>',url
+    return b'%PDF-'+url.encode(),url
+  def text(raw):return 'Avviso interpello supplenza docente '+('A045' if b'one.pdf' in raw else 'A047')+' Scadenza: 20/12/2099 10:30'
+  with patch('collector.pdf_text',text):r=scan_office(dict(url='https://office.example/list',region='Lazio',province='Roma',school='UST Roma'),Mock())
+  self.assertEqual(len(r),2);self.assertEqual({x['codes'] for x in r},{'A045','A047'})
+ def test_umbria_region(self):
+  from collector import region_name
+  self.assertEqual(region_name('Umbria'),'Umbria')
+
 if __name__=='__main__':unittest.main()

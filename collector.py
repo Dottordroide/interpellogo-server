@@ -12,7 +12,7 @@ from pypdf import PdfReader
 
 UA='InterpelloGO/1.0 (public school notices; '+os.getenv('CRAWLER_CONTACT','contact via repository')+')'
 ROME=ZoneInfo('Europe/Rome')
-CODE=re.compile(r'(?<![A-Za-z0-9])(?:[AB]-?0?\d{2}|[AB][A-Z][0-9][A-Z0-9]|[AB][A-Z][0-9]{2}|AAAA|EEEE|EEIL|EEEM|ADAA|ADEE|ADMM|ADSS|AD0J|PPPP)(?![A-Za-z0-9])')
+CODE=re.compile(r'(?<![A-Za-z0-9])(?:[AB]-?0?\d{2}|[AB][A-Z][0-9][A-Z0-9]|[AB][A-Z][0-9]{2}|AAAA|EEEE|EEIL|EEEM|EEHN|ADAA|ADEE|ADMM|ADSS|AD0J|PPPP)(?![A-Za-z0-9])')
 NOTICE=re.compile(r'\binterpell[oi]\b|avviso.{0,80}supplenz',re.I)
 EXCLUDE=re.compile(r'\b(?:esit[oi]|informativa privacy|privacy|decreto di (?:assegnazione|individuazione|nomina)|decreto assegnazione|graduatoria definitiva|rettifica graduatoria|annullamento|revoca|nomina avvenuta|assegnazione incarico)\b',re.I)
 DISCOVER=re.compile(r'albo(?:\s|[-_])|bacheca|interpell[oi]|amministrazione trasparente|notizie|novità|avvisi',re.I)
@@ -145,7 +145,7 @@ def qualify(src,url,title,text,explicit_codes='',published=''):
     r['description']=' · '.join(notes)[:700]
     return r
 
-REGIONS = ('Abruzzo','Basilicata','Calabria','Campania','Emilia Romagna','Friuli Venezia Giulia','Lazio','Liguria','Lombardia','Marche','Molise','Piemonte','Puglia','Sardegna','Sicilia','Toscana','Trentino Alto Adige',"Valle d'Aosta",'Veneto')
+REGIONS = ('Abruzzo','Basilicata','Calabria','Campania','Emilia Romagna','Friuli Venezia Giulia','Lazio','Liguria','Lombardia','Marche','Molise','Piemonte','Puglia','Sardegna','Sicilia','Toscana','Trentino Alto Adige','Umbria',"Valle d'Aosta",'Veneto')
 def region_name(value):
     norm=lambda x: re.sub(r"[^a-z]",'',x.lower())
     return next((r for r in REGIONS if norm(r)==norm(value)), '')
@@ -311,9 +311,54 @@ def document_text(client,url):
         except Exception as e: print('allegato non letto',link,str(e)[:100])
     return t
 
+def office_documents(client, url, src):
+    raw, final = client.get(url, 8_000_000)
+    if raw.startswith(b'%PDF-'):
+        return [(final, '', pdf_text(raw))]
+    soup=BeautifulSoup(raw,'html.parser')
+    for el in soup.select('script,style,nav,header,footer,aside,form'):el.decompose()
+    main=soup.select_one('.entry-content,.wp-block-post-content,article,main,#content') or soup
+    links={}
+    for a in main.select('a[href]'):
+        link=urldefrag(urljoin(final,a['href']))[0]; label=clean(a.get_text(' '))
+        if urlsplit(link).netloc!=urlsplit(final).netloc or not re.search(r'\.pdf(?:\?|$)',link,re.I):continue
+        if re.search(r'(?i)manuale|fac.simile|modello|informativa|modulo|istruzioni',label+' '+link):continue
+        links.setdefault(link,label)
+    result=[]
+    for link,label in list(links.items())[:12]:
+        try:
+            data,actual=client.get(link,8_000_000)
+            if data.startswith(b'%PDF-'):result.append((actual,label,pdf_text(data)))
+        except Exception as e:print('allegato ufficio non letto',link,str(e)[:100])
+    return result
+
+def scan_office(src,client):
+    raw,url=client.get(src['url']); found,_=parse_links(raw,url)
+    rows=[]; seen=set(); documents=set()
+    for link,title in found:
+        if link in seen or len(seen)>=8:continue
+        if urlsplit(link).netloc!=urlsplit(url).netloc:continue
+        seen.add(link)
+        try:items=office_documents(client,link,src)
+        except Exception as e:print('avviso ufficio non letto',link,str(e)[:100]);continue
+        for doc,label,text in items:
+            if doc in documents or len(documents)>=24:continue
+            documents.add(doc)
+            if not NOTICE.search(text) or not re.search(r'(?i)docent|supplenz',text):continue
+            if EXCLUDE.search(label) or old_title(label) or not deadline_info(text)[0]:continue
+            c=codes(label+' '+text)
+            if not c:continue
+            name=label if len(label)>8 and label.lower() not in ('download','scarica','documento') else ''
+            headline='Interpello '+c+(' – '+name if name else '')
+            r=qualify(src,doc,headline,text,c)
+            if r:rows.append(r)
+    print('Ufficio territoriale:',src['school'],len(seen),'articoli,',len(documents),'documenti,',len(rows),'avvisi')
+    return rows
+
 def scan(src):
     client=Client()
     if src['kind']=='national':return national(src,client)
+    if src['kind']=='office':return scan_office(src,client)
     raw,url=client.get(src['url']); found,more=parse_links(raw,url)
     more.sort(key=lambda p: (not bool(re.search(r'interpell',p,re.I)),not bool(re.search(r'albo|bacheca',p,re.I))))
     for page in more[:3]:
