@@ -110,4 +110,13 @@ class OfficeTest(unittest.TestCase):
   from collector import region_name
   self.assertEqual(region_name('Umbria'),'Umbria')
 
+class FileTitleTest(unittest.TestCase):
+ def test_pdf_filename_underscores(self):
+  found,_=parse_links(b'<a href="/interpello.pdf">INTERPELLO_A045_2026_2027.pdf</a>', 'https://school.example/')
+  self.assertEqual(len(found),1)
+  self.assertEqual(codes(found[0][1]),'A045')
+ def test_pdf_excluded(self):
+  found,_=parse_links(b'<a href="/esito.pdf">ESITO_INTERPELLO_A045.pdf</a>', 'https://school.example/')
+  self.assertEqual(found,[])
+
 if __name__=='__main__':unittest.main()

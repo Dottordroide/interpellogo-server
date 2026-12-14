@@ -266,6 +266,9 @@ def parse_links(raw,url):
     for a in soup.select('a[href]'):
         link=urldefrag(urljoin(url,a['href']))[0]; title=clean(a.get_text(' ') or a.get('title',''))
         if not link.startswith('https://') or link==url:continue
+        # Filenames commonly use underscores instead of spaces. Keep links unchanged.
+        if re.search(r'\.pdf(?:\?|$)',link,re.I):
+            title=clean(title.replace('_',' '))
         if EXCLUDE.search(title):continue
         tr=a.find_parent('tr')
         if tr is not None and (len(title)<12 or title.lower() in ('dettaglio','visualizza','documento','scarica')):
@@ -416,7 +419,7 @@ def main():
                         r['codes']=' '.join(sorted(set(prior['codes'].split()+r['codes'].split())))
                         if prior['deadline'] and not r['deadline']:r['deadline']=prior['deadline'];r['deadlineDay']=prior['deadlineDay']
                     rows[r['id']]=r
-    values=list(rows.values()); stats=dict(ok=ok,failed=failed,rows=len(values),configured=len(sources),qualityVersion=2,withDeadline=sum(bool(r['deadline']) for r in values),withCodes=sum(bool(r['codes']) for r in values));print(stats)
+    values=list(rows.values()); stats=dict(ok=ok,failed=failed,rows=len(values),configured=len(sources),qualityVersion=2,withDeadline=sum(bool(r['deadline']) for r in values),withCodes=sum(bool(r['codes']) for r in values),withDeadlineDay=sum(bool(r.get('deadlineDay')) for r in values));print(stats)
     if not ok:raise SystemExit('Nessuna fonte consultata')
     if dry:return
     def post(path,body):
