@@ -1,4 +1,4 @@
-name: Test IA InterpelloGO
+name: Diagnosi IA v3
 on:
   workflow_dispatch:
 permissions: {}
@@ -37,4 +37,4 @@ jobs:
               if os.environ.get('SERVER','').rstrip('/')!=base:
                   raise SystemExit('SERVER_URL assente o diverso dal Worker previsto')
               token=os.environ.get('TOKEN','')
-              if not token or token.strip()!=token or not token.isprintable():
+              if not token or token.strip()!=token or not token.isprintable(): raise SystemExit('INGEST_TOKEN assente o con spazi esterni o caratteri di controllo')
