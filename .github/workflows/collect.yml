@@ -45,11 +45,13 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils tesseract-ocr tesseract-ocr-ita
         if: vars.ENABLE_OCR == '1'
       - name: Test del collector
-        run: python -m unittest -q test_collector.py
+        run: python -m unittest -q test_collector.py test_v4.py
       - run: python collector.py
         env:
           SERVER_URL: ${{ vars.SERVER_URL }}
           INGEST_TOKEN: ${{ secrets.INGEST_TOKEN }}
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          ENABLE_ONLINE_AI: ${{ vars.ENABLE_ONLINE_AI || '0' }}
           ENABLE_OCR: ${{ vars.ENABLE_OCR || '0' }}
           BATCH_SIZE: ${{ vars.BATCH_SIZE || '20' }}
           CRAWLER_CONTACT: ${{ vars.CRAWLER_CONTACT }}
