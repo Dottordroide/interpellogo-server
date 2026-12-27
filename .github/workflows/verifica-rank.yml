@@ -1,0 +1,51 @@
+name: Verifica InterpelloGO v4
+on: workflow_dispatch
+permissions: {}
+jobs:
+  diagnosi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Prepara requests
+        run: python -m pip install "requests>=2.32,<3"
+      - name: Verifica health e rank
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.INGEST_TOKEN }}
+          SERVER: ${{ vars.SERVER_URL }}
+        run: |
+          set -eu
+          trap 'echo "Test incompleto o fallito"; exit 1' EXIT
+          python -u - <<'PY'
+          import os, requests
+          base = 'https://interpellogo.interpellogo.workers.dev'
+          if os.getenv('SERVER','').rstrip('/') != base:
+              raise SystemExit('Verificare SERVER_URL')
+          token = os.getenv('TOKEN','')
+          if not token or token.strip()!=token or not token.isprintable():
+              raise SystemExit('Verificare INGEST_TOKEN')
+          titles = ['Graduatoria definitiva di istituto','Interpello urgente docente A045 supplenza 18 ore','Archivio interpelli']
+          try:
+              h = requests.get(base+'/health',timeout=15,allow_redirects=False)
+              print('GET /health HTTP', h.status_code)
+              r = requests.post(base+'/rank',json={'titles':titles},headers={'Authorization':'Bearer '+token},timeout=35,allow_redirects=False)
+              print('POST /rank HTTP', r.status_code)
+          except Exception as e:
+              raise SystemExit('Errore richiesta '+type(e).__name__) from None
+          if r.status_code != 200:
+              if r.headers.get('cf-mitigated')=='challenge':
+                  print('Challenge Cloudflare')
+              raise SystemExit('Richiesta rank fallita')
+          try:
+              data = r.json()
+          except ValueError:
+              raise SystemExit('Risposta rank non JSON') from None
+          order = data.get('order') if isinstance(data,dict) else None
+          if not isinstance(order,list) or not order or not all(type(i)==int and 0<=i<len(titles) for i in order):
+              raise SystemExit('Ordine assente, vuoto o non valido')
+          print('Ordine utilizzabile', list(dict.fromkeys(order)))
+          if h.status_code != 200:
+              raise SystemExit('Controllare health')
+          PY
+          trap - EXIT
+          echo "VERIFICA COMPLETATA"
