@@ -13,6 +13,7 @@ from pypdf import PdfReader
 from semantic_ai import AI
 from candidature import contacts
 from discovery import discover
+from territori41 import locate
 
 UA='InterpelloGO/1.0 (public school notices; '+os.getenv('CRAWLER_CONTACT','contact via repository')+')'
 ROME=ZoneInfo('Europe/Rome')
@@ -192,6 +193,7 @@ def qualify(src,url,title,text,explicit_codes='',published=''):
     preventive=bool(re.search(r'(?i)interpell.{0,45}preventiv|preventiv.{0,45}interpell',title+' '+text[:500]))
     if not day and not recent and not (current and preventive):return None
     if len(text)<40 and not day:return None
+    src=locate(src,text)
     r=row(src,url,title,'',explicit_codes or codes(title+' '+text))
     r.update(contacts(text))
     r['deadline']=exact; r['deadlineDay']=day
@@ -235,6 +237,7 @@ def national_detail(raw, url, published=''):
                 school,province,region=parts[0],parts[1],region_name(parts[-1]);break
         if region:break
     if not region:return None,False
+    annotate_links(soup,url)
     text=clean(soup.get_text(' '))
     status={clean(x).upper() for x in soup.stripped_strings}
     if status.intersection({'SCADUTO','REVOCATO','ANNULLATO','CHIUSO','NON ATTIVO','ARCHIVIATO'}):return None,True
@@ -351,6 +354,10 @@ def parse_links(raw,url):
         # Filenames commonly use underscores instead of spaces. Keep links unchanged.
         if re.search(r'\.pdf(?:\?|$)',link,re.I):
             title=clean(title.replace('_',' '))
+            if len(title)<10 or title.lower() in ('scarica documento','scarica allegato','download pdf'):
+                from urllib.parse import unquote
+                name=clean(unquote(urlsplit(link).path.split('/')[-1]).replace('_',' ').replace('-',' '))
+                if NOTICE.search(name):title=name[:450]
         if EXCLUDE.search(title):continue
         tr=a.find_parent('tr')
         if tr is not None and (len(title)<12 or title.lower() in ('dettaglio','visualizza','documento','scarica')):
@@ -377,7 +384,14 @@ def parse_links(raw,url):
         discover=known[:3]+list(dict.fromkeys(extra_urls))[:1]
     return list(dict.fromkeys(out)), list(dict.fromkeys(discover))
 def pdf_text(raw):
-    pdf=PdfReader(io.BytesIO(raw)); t=clean(' '.join(p.extract_text() or '' for p in list(pdf.pages)[:12]))[:45000]
+    from itertools import islice
+    chunks=[]
+    try:
+        for page in islice(PdfReader(io.BytesIO(raw)).pages,12):
+            try:chunks.append(page.extract_text() or '')
+            except Exception:continue
+    except Exception:pass
+    t=clean(' '.join(chunks))[:45000]
     if len(t)>=60 or os.getenv('ENABLE_OCR')!='1' or not shutil.which('pdftoppm') or not shutil.which('tesseract'):return t
     try:
         with tempfile.TemporaryDirectory() as d:
@@ -387,8 +401,16 @@ def pdf_text(raw):
             for f in sorted(Path(d).glob('page-*.png')):
                 res=subprocess.run(['tesseract',str(f),'stdout','-l','ita'],capture_output=True,timeout=18,check=True)
                 chunks.append(res.stdout.decode('utf-8','replace'))
-            return clean(' '.join(chunks))[:45000]
+            return clean(' '.join(chunks))[:45000] or t
     except (OSError,subprocess.SubprocessError):return t
+
+def annotate_links(main,final):
+    for a in main.select('a[href]'):
+        href=a['href']
+        if href.lower().startswith('mailto:') and '@' not in a.get_text():
+            a.append(' '+href[7:].split('?')[0])
+        elif re.search('candid|modulo|form |compila|piattaforma',a.get_text(' '),re.I) and urljoin(final,href).startswith('https://'):
+            a.append(' '+urljoin(final,href))
 
 def document_text(client,url):
     raw,final=client.get(url,8_000_000)
@@ -397,12 +419,7 @@ def document_text(client,url):
     soup=BeautifulSoup(raw,'html.parser')
     for el in soup.select('script,style,nav,header,footer,aside,form'):el.decompose()
     main=soup.select_one('.entry-content,.wp-block-post-content,article,main,#content') or soup
-    for a in main.select('a[href]'):
-        href=a['href']
-        if href.lower().startswith('mailto:') and '@' not in a.get_text():
-            a.append(' '+href[7:].split('?')[0])
-        elif re.search('candid|modulo|form |compila|piattaforma',a.get_text(' '),re.I) and urljoin(final,href).startswith('https://'):
-            a.append(' '+urljoin(final,href))
+    annotate_links(main,final)
     t=clean(main.get_text(' '))[:16000]
     publication=soup.select_one('meta[property="article:published_time"], time[datetime]')
     if publication:
@@ -439,6 +456,7 @@ def office_documents(client, url, src):
             if data.startswith(b'%PDF-'):result.append((actual,label,pdf_text(data)))
         except Exception as e:print('allegato ufficio non letto',link,str(e)[:100])
     if not links:
+        annotate_links(main,final)
         text=clean(main.get_text(' '))[:16000]
         heading=soup.select_one('h1') or main.select_one('h2')
         label=clean(heading.get_text(' ')) if heading else ''
@@ -549,17 +567,59 @@ def deduplicate_content(rows):
         result.append(r)
     return result
 
+def regional_batch(schools,n,turn):
+    """One rotating province per region, then a size-proportional national pass."""
+    groups={}
+    for s in schools:
+        region=region_name(s['region']) or s['region'].strip()
+        groups.setdefault(region,{}).setdefault(s['province'].strip().casefold(),[]).append(s)
+    if not groups:return []
+    selected={}
+    target=min(len(schools),n)
+    regions=sorted(groups)
+    count=min(target,len(regions))
+    for j in range(count):
+        step,idx=divmod(turn*count+j,len(regions))
+        area=groups[regions[idx]]
+        cycle,p=divmod(step,len(area))
+        candidates=area[sorted(area)[p]]
+        s=candidates[cycle%len(candidates)]
+        selected[s['url']]=s
+    if len(selected)<target:
+        # Keep the second pass independent of region size and CSV ordering.
+        pool=sorted(schools,key=lambda s:hashlib.sha256(s['url'].encode()).digest())
+        start=turn*(target-count)
+        for k in range(len(pool)):
+            s=pool[(start+k)%len(pool)]
+            selected[s['url']]=s
+            if len(selected)>=target:break
+    return list(selected.values())
+
 def source_list():
     with open('sources.csv',encoding='utf-8-sig',newline='') as f: base=list(csv.DictReader(f))
+    turn=int(os.getenv('GITHUB_RUN_NUMBER') or int(time.time()//1800))
+    with open('uffici41.csv',encoding='utf-8-sig',newline='') as f: offices=list(csv.DictReader(f))
+    # Limit extra office requests per cycle.
+    base.extend(offices[turn%2::2])
     p=Path('schools.csv')
     if p.exists():
-        with p.open(encoding='utf-8-sig',newline='') as f: raw_schools=list(csv.DictReader(f))
-        schools=clean_school_sources(raw_schools)
-        print('Anagrafica:',len(raw_schools),'righe,',len(schools),'URL distinti validi sintatticamente')
-        # Rotate modest batches: one batch per scheduled half-hour.
-        n=max(1,int(os.getenv('BATCH_SIZE','20'))); n=min(n,60)
-        if schools:
-            start=(int(time.time()//1800)*n)%len(schools); base+=(schools+schools)[start:start+min(n,len(schools))]
+        with p.open(encoding='utf-8-sig',newline='') as f: raw=list(csv.DictReader(f))
+        schools=clean_school_sources(raw)
+        fixed={x['url'].rstrip('/') for x in base}
+        schools=[s for s in schools if s['url'].rstrip('/') not in fixed]
+        # Retire legacy school domains only if a matching edu.it URL exists.
+        modern={urlsplit(s['url']).hostname.removeprefix('www.').removesuffix('.edu.it')
+                for s in schools if urlsplit(s['url']).hostname.endswith('.edu.it')}
+        def legacy(s):
+            host=urlsplit(s['url']).hostname.removeprefix('www.')
+            return host.endswith('.gov.it') and host[:-7] in modern and not urlsplit(s['url']).path.strip('/')
+        schools=[s for s in schools if not legacy(s)]
+        n=max(1,min(60,int(os.getenv('BATCH_SIZE','20'))))
+        batch=regional_batch(schools,n,turn)
+        print('Anagrafica:',len(raw),'URL in rotazione:',len(schools),'selezionati:',len(batch))
+        if not batch:print('ATTENZIONE: nessuna scuola valida nel CSV')
+        base.extend(batch)
+    else:print('ATTENZIONE: manca schools.csv')
     return list({r['url']:r for r in base}.values())
 
 def main():
@@ -588,6 +648,9 @@ def main():
             web['webErrors']=web.get('webErrors',0)+1
             print('Ricerca web non disponibile',type(e).__name__)
     # Serialize same-host sources; modest concurrency across groups.
+    def regions(items):
+        return sorted({region_name(s.get('region','')) for s in items} - {''})
+    completed=[]; errors={}
     groups={}
     for s in sources:groups.setdefault(urlsplit(s['url']).netloc,[]).append(s)
     def group(items):
@@ -599,7 +662,12 @@ def main():
     with ThreadPoolExecutor(max_workers=4) as pool:
         for result in pool.map(group,groups.values()):
             for s,rr,e in result:
-                if e:failed+=1; print('FAIL',s['url'],e[:180]);continue
+                if e is not None:
+                    failed+=1
+                    category=next((k for k,pattern in [('dns','name or service|name resolution|nodename'),('redirect','redirect'),('tls','ssl|certifica'),('403','403 client'),('robots','robots.txt'),('timeout','timed out|timeout')] if re.search(pattern,e,re.I)),'other')
+                    errors[category]=errors.get(category,0)+1
+                    print('FAIL',s['url'],e[:180]);continue
+                completed.append(s)
                 ok+=1; print('OK',s['url'],len(rr))
                 if rr and s['kind']=='web' and urlsplit(s['url']).hostname.endswith('.edu.it'):
                     discovered.add('https://'+urlsplit(s['url']).hostname+'/')
@@ -610,7 +678,16 @@ def main():
                         if prior['deadline'] and not r['deadline']:r['deadline']=prior['deadline'];r['deadlineDay']=prior['deadlineDay']
                         if prior.get('email') and not r.get('email') and r.get('method')!='form':continue
                     rows[r['id']]=r
-    values=deduplicate_content(list(rows.values())); stats=dict(ok=ok,failed=failed,rows=len(values),configured=len(sources),qualityVersion=2,withDeadline=sum(bool(r['deadline']) for r in values),withCodes=sum(bool(r['codes']) for r in values),withDeadlineDay=sum(bool(r.get('deadlineDay')) for r in values));stats.update(AI.stats());stats.update(web);stats["contacts"]=sum(bool(r.get("email")) for r in values);stats['duplicatesRemoved']=len(rows)-len(values);print(stats)
+    values=deduplicate_content(list(rows.values())); stats=dict(ok=ok,failed=failed,rows=len(values),configured=len(sources),qualityVersion=2,withDeadline=sum(bool(r['deadline']) for r in values),withCodes=sum(bool(r['codes']) for r in values),withDeadlineDay=sum(bool(r.get('deadlineDay')) for r in values));stats.update(AI.stats());stats.update(web);stats["contacts"]=sum(bool(r.get("email")) for r in values);stats['duplicatesRemoved']=len(rows)-len(values)
+    stats.update(collectorVersion='4.1',regionsPlanned=len(regions(sources)),regionsRead=len(regions(completed)),
+        provincesRead=len({(region_name(s.get('region','')),s['province'].casefold()) for s in completed if s.get('province') and region_name(s.get('region',''))}),
+        officesRead=sum(s['kind']=='office' for s in completed),failures=errors,
+        forms=sum(r.get('method')=='form' for r in values),
+        formLinks=sum(bool(r.get('form')) for r in values),
+        officeContacts=sum(bool(r.get('officeEmail') or r.get('officePec')) for r in values))
+    print('Regioni con fonti lette:',regions(completed))
+    print('Regioni senza fonti lette:',sorted(set(REGIONS)-set(regions(completed))))
+    print(stats)
     if not ok:raise SystemExit('Nessuna fonte consultata')
     if dry:return
     if discovered:
@@ -618,4 +695,5 @@ def main():
         except Exception as e:print('Salvataggio fonti non disponibile',type(e).__name__)
     for i in range(0,len(values),40):post('/ingest',{'rows':values[i:i+40]})
     post('/complete',{'stats':stats})
+    print('Archivio aggiornato, righe inviate:',len(values))
 if __name__=='__main__':main()
