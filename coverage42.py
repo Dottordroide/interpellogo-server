@@ -13,7 +13,7 @@ def key(url):
     return urlunsplit((u.scheme.lower(),u.netloc.lower(),u.path.rstrip('/') or '/',u.query,''))
 
 def error_kind(error):
-    for name,p in [('dns',r'name or service|name resolution|nodename|getaddrinfo|NXDOMAIN'),
+    for name,p in [('challenge',r'pagina di verifica|challenge page'),('dns',r'name or service|name resolution|nodename|getaddrinfo|NXDOMAIN'),
                    ('tls',r'SSL|certificat'),('robots',r'robots.txt non consente|crawl-delay'),
                    ('403',r'\b403\b'),('429',r'\b429\b'),('redirect',r'redirect'),
                    ('404',r'\b404\b'),('timeout',r'timed out|timeout')]:
@@ -38,17 +38,17 @@ class Health:
     def canonical(self,s):
         e=self.entry(s); url=e.get('canonical','')
         return url if url and int(e.get('success',0))>=self.now-7*86400 and redirect_allowed(s['url'],url) else ''
-    def record(self,s,error=None,canonical=''):
+    def record(self,s,error=None,canonical='',rows=0):
         k=key(s['url']); old=self.entries.get(k,{})
         if error is None:
-            self.entries[k]=dict(last=self.now,success=self.now,failures=0,next=0,status='ok')
+            self.entries[k]=dict(last=self.now,success=self.now,failures=0,next=0,status='ok',lastRows=rows,lastHit=self.now if rows else int(old.get('lastHit',0)),totalRows=int(old.get('totalRows',0))+rows)
             if canonical and canonical!=s['url'] and redirect_allowed(s['url'],canonical):
                 self.entries[k]['canonical']=canonical
         else:
             kind=error_kind(error); count=min(12,int(old.get('failures',0))+1)
-            base={'dns':86400,'tls':86400,'403':86400,'robots':3*86400,'429':6*3600,'redirect':86400,'404':86400,'timeout':1800}.get(kind,3600)
+            base={'challenge':6*3600,'dns':86400,'tls':86400,'403':86400,'robots':3*86400,'429':6*3600,'redirect':86400,'404':86400,'timeout':1800}.get(kind,3600)
             wait=min(14*86400,base*2**min(4,count-1))
-            self.entries[k]=dict(last=self.now,success=int(old.get('success',0)),failures=count,next=self.now+wait,status=kind)
+            self.entries[k]=dict(last=self.now,success=int(old.get('success',0)),failures=count,next=self.now+wait,status=kind,lastRows=int(old.get('lastRows',0)),lastHit=int(old.get('lastHit',0)),totalRows=int(old.get('totalRows',0)))
     def save(self):
         try:
             self.path.parent.mkdir(parents=True,exist_ok=True)
@@ -56,6 +56,9 @@ class Health:
             tmp.write_text(json.dumps({'version':1,'sources':self.entries},separators=(',',':'),sort_keys=True))
             os.replace(tmp,self.path)
         except OSError as e:print('Stato fonti non salvato:',type(e).__name__)
+    def productive(self,s):
+        hit=int(self.entry(s).get('lastHit',0))
+        return hit>0 and hit>=self.now-7*86400
     def school_batch(self,schools,n,turn,region_name):
         due=[s for s in schools if self.due(s)]
         groups={}
@@ -68,10 +71,14 @@ class Health:
             # Oldest attempt first, including across provinces.
             s=min(groups[r],key=lambda s:self.order(s,turn))
             chosen.append(s);seen.add(key(s['url']))
+        # Maximum 20% additional seats for recently productive sources.
+        productive=[s for s in due if self.productive(s) and key(s['url']) not in seen]
+        for s in sorted(productive,key=lambda s:self.order(s,turn))[:min(n//5,max(0,n-len(chosen)))]:
+            chosen.append(s);seen.add(key(s['url']))
         for s in sorted(due,key=lambda s:self.order(s,turn)):
             if len(chosen)>=n:break
             if key(s['url']) not in seen:chosen.append(s);seen.add(key(s['url']))
         return chosen
     def summary(self):
-        return dict(stateSources=len(self.entries),canonicalConfirmed=sum(bool(v.get('canonical')) for v in self.entries.values()),stateCooldown=sum(int(v.get('next',0))>self.now for v in self.entries.values()),
+        return dict(productiveSources7d=sum(int(v.get('lastHit',0))>0 and int(v.get('lastHit',0))>=self.now-7*86400 for v in self.entries.values()),stateSources=len(self.entries),canonicalConfirmed=sum(bool(v.get('canonical')) for v in self.entries.values()),stateCooldown=sum(int(v.get('next',0))>self.now for v in self.entries.values()),
                     stateSuccess7d=sum(int(v.get('success',0))>=self.now-7*86400 and int(v.get('success',0))>0 for v in self.entries.values()))

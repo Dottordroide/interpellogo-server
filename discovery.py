@@ -2,6 +2,7 @@
 import csv,os,re,requests,time
 from territori41 import PROVINCES
 from pathlib import Path
+from urllib.parse import unquote
 from urllib.parse import urlsplit,urldefrag
 REGIONS="Abruzzo|Basilicata|Calabria|Campania|Emilia-Romagna|Friuli-Venezia Giulia|Lazio|Liguria|Lombardia|Marche|Molise|Piemonte|Puglia|Sardegna|Sicilia|Toscana|Trentino-Alto Adige|Umbria|Valle d'Aosta|Veneto".split('|')
 TOPICS=['interpelli nazionali supplenze docenti','avvisi ricerca supplenti scuola secondaria','interpelli sostegno primaria','interpelli sostegno scuola secondaria','interpelli scuola infanzia','interpelli scuola primaria','interpelli ATA assistente amministrativo','interpelli collaboratore scolastico','supplenze urgenti docenti','avvisi disponibilità supplenze brevi']
@@ -13,23 +14,46 @@ def daily_queries(day):
     local=['interpello supplenze scuole provincia di '+PROVINCES[(day*5+i)%len(PROVINCES)] for i in range(5)]
     return regional+local+TOPICS[day%2::2]
 
+def official_host(h,known):
+    if h in known:return True
+    if h.endswith(('.edu.it','.istruzione.it')) or h=='mim.gov.it':return True
+    return h.endswith('.gov.it') and bool(re.search(r'istruzion|scuol|(?:^|\.)us[rtp]|(?:^|\.)atp',h))
+
 def relevant(h,title,url,known):
-    if not (h.endswith(('.edu.it','.gov.it','.istruzione.it')) or h in known):return False
-    if h.endswith('.gov.it') and h not in known and h!='mim.gov.it' and not re.search(r'istruzion|scuol|(?:^|\.)us[rtp]|(?:^|\.)atp',h):return False
+    if not official_host(h,known):return False
     if re.search(r'(?i)agenzia (?:delle )?entrate|interpello tributario|mobilit[àa] volontaria|iscrizioni (?:alunni|anno scolastico)|interpello fiscale',title):return False
-    return (not title and h.endswith('.edu.it')) or bool(re.search(r'(?i)interpell|supplenz|ricerca (?:di )?docent|reclutamento (?:di )?docent|disponibilit.{0,30}(?:docent|insegnant|personale ata)',title+' '+urlsplit(url).path))
+    return (not title and h.endswith('.edu.it')) or bool(re.search(r'(?i)interpell|supplenz|ricerca (?:di )?(?:docent|insegnant|personale ata)|reclutamento (?:di )?docent|disponibilit.{0,30}(?:docent|insegnant|personale ata)|(?:avvis|band|albo|pubblicazion).{0,80}(?:docent|posto|classe di concorso)',title+' '+unquote(urlsplit(url).path).replace('-',' ').replace('_',' ')))
 
 def host(url):
     return (urlsplit(url).hostname or '').lower().removeprefix('www.')
 
-def search(q,key):
+def search(q,key,domains=None,recent=True):
+    payload=dict(query=q,search_depth='basic',auto_parameters=False,max_results=20,include_answer=False,include_raw_content=False,country='italy')
+    if recent:payload['time_range']='month'
+    if domains:payload['include_domains']=domains[:60]
     res=requests.post('https://api.tavily.com/search',headers={'Authorization':'Bearer '+key},
-        json=dict(query=q,search_depth='basic',auto_parameters=False,max_results=20,time_range='month',include_answer=False,include_raw_content=False),timeout=16,allow_redirects=False)
+        json=payload,timeout=16,allow_redirects=False)
     res.raise_for_status()
     return res.json()['results']
 
+def search_domains(query,sources):
+    # Queries for a specific region use known institutional portals there.
+    # Do not constrain all five queries: unknown schools are still discoverable.
+    norm=lambda x:re.sub(r'[^a-z]','',x.casefold())
+    q=norm(query)
+    result=[]
+    for src in sources:
+        region=norm(src.get('region') or '')
+        province=norm(src.get('province') or '')
+        if src.get('kind')=='regional_info':continue
+        if not ((region and region in q) or (province and 'provinciadi'+province in q)):continue
+        h=host(src['url'])
+        if h and (h.endswith(('.edu.it','.gov.it','.istruzione.it')) or src.get('kind')=='office'):
+            result.append((src.get('kind')!='office',h))
+    return list(dict.fromkeys(h for _,h in sorted(result)))[:60]
+
 def discover(api,token,sources,stats):
-    stats.update(webQueries=0,webErrors=0,webPages=0,onlineAI='off')
+    stats.update(webQueries=0,webErrors=0,webPages=0,onlineAI='off',webResults=0,webRejectedDomains=0,webRejectedTitles=0,webRejectedURLs=0,webDuplicateResults=0,webScopedQueries=0,webArchiveQueries=0,webSkipped=0)
     key=os.getenv('TAVILY_API_KEY')
     if not key:return []
     def post(path,data):
@@ -37,15 +61,21 @@ def discover(api,token,sources,stats):
         r.raise_for_status()
         return r.json()
     known={}
+    reference=list(sources)
+    for path in ('sources_reference.csv','uffici41.csv','fonti42.csv','fonti43.csv'):
+        if Path(path).exists():
+            with open(path,encoding='utf-8-sig',newline='') as f:reference.extend(csv.DictReader(f))
     if Path('schools.csv').exists():
         with open('schools.csv',encoding='utf-8-sig',newline='') as f:
             for s in csv.DictReader(f):
-                try:known[host(s['url'])]=s
+                try:
+                    h=host(s['url'])
+                    if h.endswith(('.edu.it','.gov.it','.istruzione.it')) and s.get('region') and s.get('province'):known[h]=s
                 except ValueError:pass
-    known.update({host(s['url']):s for s in sources})
+    known.update({host(s['url']):s for s in reference})
     # On a shared institutional host, the query is not geographic proof.
     ambiguous=set()
-    for s in sources:
+    for s in reference:
         h=host(s['url'])
         if (s.get('region'),s.get('province'))!=(known[h].get('region'),known[h].get('province')):ambiguous.add(h)
     for h in ambiguous:known[h]=dict(school=h,region='',province='')
@@ -57,26 +87,36 @@ def discover(api,token,sources,stats):
     stats['webSlot']=slot
     found={}; per_query=[]
     stats['webSkipped']=0
-    for q in daily_queries(int(time.time()//86400))[slot::6]:
+    for i,q in enumerate(daily_queries(int(time.time()//86400))[slot::6]):
         stats['webQueries']+=1
-        try:items=search(q,key)
+        domains=search_domains(q,reference) if i<3 else []
+        recent=i!=4
+        stats['webScopedQueries']+=int(bool(domains));stats['webArchiveQueries']+=int(not recent)
+        try:items=search(q,key,domains,recent)
         except Exception:stats['webErrors']+=1;continue
         current=[]
         for item in items:
+            stats['webResults']+=1
             try:
                 url=urldefrag(item.get('url',''))[0]; h=host(url)
-                if not url.startswith('https://') or len(url)>800 or not re.fullmatch('[a-z0-9.-]+',h):continue
-                if not h.endswith(('.edu.it','.gov.it','.istruzione.it')) and h not in known:continue
+                parsed=urlsplit(url)
+                if not url.startswith('https://') or len(url)>800 or not re.fullmatch('[a-z0-9.-]+',h) or parsed.username or parsed.password or parsed.port not in (443,None):
+                    stats['webRejectedURLs']+=1;continue
+                if not official_host(h,known):
+                    stats['webRejectedDomains']+=1;continue
                 title=' '.join((item.get('title') or '').split())[:220]
                 if not relevant(h,title,url,known):
-                    stats['webSkipped']+=1
+                    stats['webRejectedTitles']+=1
                     continue
                 src=known.get(h,{})
                 if url not in found:
                     found[url]=dict(url=url,kind='web',heading=title,school=src.get('school') or h,region=src.get('region',''),province=src.get('province',''))
                     current.append(url)
-            except (TypeError,ValueError):continue
+                else:stats['webDuplicateResults']+=1
+            except (TypeError,ValueError,AttributeError):stats['webRejectedURLs']+=1;continue
         per_query.append(current)
+    stats['webSkipped']=stats['webRejectedURLs']+stats['webRejectedDomains']+stats['webRejectedTitles']+stats['webDuplicateResults']
+    print('Tavily:',stats['webQueries'],'query,',stats['webResults'],'risultati,',stats['webRejectedDomains'],'domini esclusi,',stats['webRejectedTitles'],'titoli esclusi,',stats['webDuplicateResults'],'duplicati')
     # Bounded result fetching; equal opportunity for all scheduled queries.
     chosen=[]
     for i in range(max((len(q) for q in per_query),default=0)):
