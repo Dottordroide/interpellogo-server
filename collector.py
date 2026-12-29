@@ -18,7 +18,7 @@ from coverage42 import Health, error_kind, key as source_key
 from net42 import redirect_allowed, https_candidate, legacy_stem
 from improvements43 import AUDIT, challenge_page, archive_next, replace_aliases
 
-UA='InterpelloGO/4.3 (public school notices; '+os.getenv('CRAWLER_CONTACT','contact via repository')+')'
+UA='InterpelloGO/4.3.1 (public school notices; '+os.getenv('CRAWLER_CONTACT','contact via repository')+')'
 ROME=ZoneInfo('Europe/Rome')
 CODE=re.compile(r'(?<![A-Za-z0-9])(?:[AB]-?0?\d{2}|[AB][A-Z][0-9][A-Z0-9]|[AB][A-Z][0-9]{2}|AAAA|EEEE|EEIL|EEEM|EEHN|ADAA|ADEE|ADMM|ADSS|AD0J|PPPP)(?![A-Za-z0-9])')
 NOTICE=re.compile(r'\binterpell[oi]\b|avviso.{0,80}supplenz',re.I)
@@ -406,7 +406,7 @@ def national(src,client):
         if not links:
             page=clean(soup.get_text(' '))
             # Only explicit institutional zero results, not a generic blank/error page.
-            empty=re.search(r'(?i)nessun[oa] (?:interpello|risultato|pubblicazione)(?: disponibile| trovato| presente)?|(?:interpelli|risultati|pubblicazioni)\s*[:=]\s*0\b|\b0\s+pubblicazioni\b',page)
+            empty=re.search(r'(?i)\bnessun(?:[oa])?\s+(?:interpello|risultato|pubblicazione)\b(?:\s+(?:disponibile|trovat[oa]|presente))?|\b(?:interpelli|risultati|pubblicazioni)\s*[:=]\s*0\b|\b0\s+pubblicazioni\b',page)
             if empty:
                 AUDIT.add('nationalExplicitEmpty')
                 return []
@@ -912,7 +912,7 @@ def main():
     completed=[s for s in completed if s['kind']!='regional_info']
     stats.update({k:0 for k in ('nationalChallenge','nationalFetchErrors','nationalTableRows','nationalExplicitEmpty','nationalDetailsAttempted','nationalDetailsRecognized','nationalDetailErrors','nationalUnknownMarkup','nationalRows','officeArchivePages','webQualifiedRows','webPagesRead','webPagesFailed','webPagesSuppressed')})
     stats.update(AUDIT.snapshot())
-    stats.update(collectorVersion='4.3',regionsPlanned=len(regions(sources)),regionsRead=len(regions(completed)),
+    stats.update(collectorVersion='4.3.1',regionsPlanned=len(regions(sources)),regionsRead=len(regions(completed)),
         informationSourcesRead=len(information),regionsInformationRead=regions(information),sourcesWithNotices=len(productive),noticeRegions=regions(values),noticeRegionsCount=len(regions(values)),
         provincesRead=len({(region_name(s.get('region','')),s['province'].casefold()) for s in completed if s.get('province') and region_name(s.get('region',''))}),
         officesRead=sum(s['kind']=='office' for s in completed),failures=errors,
