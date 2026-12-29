@@ -48,7 +48,7 @@ jobs:
       - name: Test del collector
         env:
           ENABLE_AI: '0'
-        run: python -m unittest -q test_collector.py test_v4.py test_41.py test_42.py test_43.py
+        run: python -m unittest -q test_collector.py test_v4.py test_41.py test_42.py test_43.py test_44.py
       - name: Ripristina memoria delle fonti
         uses: actions/cache/restore@v4
         continue-on-error: true
