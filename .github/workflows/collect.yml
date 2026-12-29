@@ -19,6 +19,7 @@ jobs:
       HF_HUB_DOWNLOAD_TIMEOUT: '30'
       TOKENIZERS_PARALLELISM: 'false'
       OMP_NUM_THREADS: '2'
+      SOURCE_STATE_PATH: .collector-state/sources42.json
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -45,7 +46,17 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils tesseract-ocr tesseract-ocr-ita
         if: vars.ENABLE_OCR == '1'
       - name: Test del collector
-        run: python -m unittest -q test_collector.py test_v4.py
+        env:
+          ENABLE_AI: '0'
+        run: python -m unittest -q test_collector.py test_v4.py test_41.py test_42.py
+      - name: Ripristina memoria delle fonti
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: .collector-state
+          key: collector-state42-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            collector-state42-
       - run: python collector.py
         env:
           SERVER_URL: ${{ vars.SERVER_URL }}
@@ -53,5 +64,12 @@ jobs:
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           ENABLE_ONLINE_AI: ${{ vars.ENABLE_ONLINE_AI || '0' }}
           ENABLE_OCR: ${{ vars.ENABLE_OCR || '0' }}
-          BATCH_SIZE: ${{ vars.BATCH_SIZE || '20' }}
+          BATCH_SIZE: ${{ vars.BATCH_SIZE || '60' }}
           CRAWLER_CONTACT: ${{ vars.CRAWLER_CONTACT }}
+      - name: Salva memoria delle fonti
+        if: always() && hashFiles('.collector-state/sources42.json') != ''
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: .collector-state
+          key: collector-state42-${{ github.run_id }}-${{ github.run_attempt }}
