@@ -7,8 +7,8 @@ REVISION = 'e8f8c211226b894fcb81acc59f3b34ba3efd5f42'
 QUERIES = {
     'notice': [
         'avviso di interpello per reclutare docenti supplenti con domanda entro una scadenza',
-        'ricerca urgente di insegnanti disponibilità per incarichi di supplenza scuola',
-        'avviso pubblico per copertura di posti vacanti di personale docente',
+        'ricerca urgente di insegnanti o personale ATA disponibilità per incarichi di supplenza scuola',
+        'avviso pubblico per conferimento supplenza posti vacanti docente sostegno assistente amministrativo collaboratore scolastico',
         'esito graduatoria nomina già assegnata revoca interpello informativa privacy regolamento',
         'orientamento iscrizioni studenti progetti scolastici riunioni corsi concorsi per esperti',
     ],

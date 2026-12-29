@@ -1,5 +1,7 @@
 """Fetch only official source pages. Search snippets are never treated as notices."""
 import csv,os,re,requests,time
+from collections import Counter
+from datetime import datetime, timezone
 from territori41 import PROVINCES
 from pathlib import Path
 from urllib.parse import unquote
@@ -34,7 +36,9 @@ def search(q,key,domains=None,recent=True):
     res=requests.post('https://api.tavily.com/search',headers={'Authorization':'Bearer '+key},
         json=payload,timeout=16,allow_redirects=False)
     res.raise_for_status()
-    return res.json()['results']
+    items=res.json()['results']
+    if not isinstance(items,list):raise ValueError('Formato risultati Tavily non valido')
+    return items
 
 def search_domains(query,sources):
     # Queries for a specific region use known institutional portals there.
@@ -52,19 +56,33 @@ def search_domains(query,sources):
             result.append((src.get('kind')!='office',h))
     return list(dict.fromkeys(h for _,h in sorted(result)))[:60]
 
+def error_label(exc):
+    # No exception body or request headers: keys and tokens stay private.
+    response=getattr(exc,'response',None)
+    status=getattr(response,'status_code',None)
+    if type(status)==int:return 'http_'+str(status)
+    if isinstance(exc,requests.exceptions.Timeout):return 'timeout'
+    if isinstance(exc,requests.exceptions.ConnectionError):return 'connection'
+    return type(exc).__name__
+
 def discover(api,token,sources,stats):
-    stats.update(webQueries=0,webErrors=0,webPages=0,onlineAI='off',webResults=0,webRejectedDomains=0,webRejectedTitles=0,webRejectedURLs=0,webDuplicateResults=0,webScopedQueries=0,webArchiveQueries=0,webSkipped=0)
-    key=os.getenv('TAVILY_API_KEY')
-    if not key:return []
+    stats.update(webQueries=0,webErrors=0,webPages=0,onlineAI='off',webResults=0,webRejectedDomains=0,webRejectedTitles=0,webRejectedURLs=0,webDuplicateResults=0,webScopedQueries=0,webArchiveQueries=0,webSkipped=0,webStatus='starting',webErrorKinds={},webQueryOutcomes=[])
+    key=(os.getenv('TAVILY_API_KEY') or '').strip()
+    if not key:
+        stats['webStatus']='missing_key';print('Tavily: chiave non configurata');return []
     def post(path,data):
         r=requests.post(api+path,json=data,headers={'Authorization':'Bearer '+token},timeout=35,allow_redirects=False)
         r.raise_for_status()
         return r.json()
     known={}
     reference=list(sources)
-    for path in ('sources_reference.csv','uffici41.csv','fonti42.csv','fonti43.csv'):
+    for path in ('sources_reference.csv','uffici41.csv','fonti42.csv','fonti43.csv','fonti44.csv'):
         if Path(path).exists():
             with open(path,encoding='utf-8-sig',newline='') as f:reference.extend(csv.DictReader(f))
+    for path in ('aliases43.csv','aliases44.csv'):
+        if Path(path).exists():
+            with open(path,encoding='utf-8-sig',newline='') as f:
+                reference.extend(dict(url=a['new_url'],region=a['region'],province=a['province'],school=a['school'],kind='html') for a in csv.DictReader(f))
     if Path('schools.csv').exists():
         with open('schools.csv',encoding='utf-8-sig',newline='') as f:
             for s in csv.DictReader(f):
@@ -79,12 +97,28 @@ def discover(api,token,sources,stats):
         h=host(s['url'])
         if (s.get('region'),s.get('province'))!=(known[h].get('region'),known[h].get('province')):ambiguous.add(h)
     for h in ambiguous:known[h]=dict(school=h,region='',province='')
-    for h in ('mim.gov.it','nuvola.madisoft.it','web.spaggiari.eu','madinterpello.portaleargo.it'):
+    for h in ('mim.gov.it','nuvola.madisoft.it','web.spaggiari.eu','madinterpello.portaleargo.it','interpelloweb.it'):
         if h in known:known[h]=dict(school=h,region='',province='')
 
-    slot=post('/reserve',{}).get('slot')
-    if type(slot)!=int or not 0<=slot<6:return []
+    now=int(time.time())
+    stats['webExpectedSlot']=(now%86400)//14400
+    stats['webNextWindowUTC']=datetime.fromtimestamp((now//14400+1)*14400,timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+    try:
+        reservation=post('/reserve',{})
+    except Exception as exc:
+        stats['webErrors']=1;stats['webStatus']='reserve_error';stats['webErrorKinds']={error_label(exc):1}
+        print('Tavily: prenotazione fallita',error_label(exc));return []
+    if not isinstance(reservation,dict) or 'slot' not in reservation:
+        stats['webStatus']='invalid_reservation';stats['webErrors']=1;return []
+    slot=reservation['slot']
+    if slot is None:
+        stats['webStatus']='slot_already_used'
+        print('Tavily: finestra gia riservata; prossima finestra',stats['webNextWindowUTC'])
+        return []
+    if type(slot)!=int or not 0<=slot<6:
+        stats['webStatus']='invalid_reservation';stats['webErrors']=1;return []
     stats['webSlot']=slot
+    errors=Counter()
     found={}; per_query=[]
     stats['webSkipped']=0
     for i,q in enumerate(daily_queries(int(time.time()//86400))[slot::6]):
@@ -93,7 +127,10 @@ def discover(api,token,sources,stats):
         recent=i!=4
         stats['webScopedQueries']+=int(bool(domains));stats['webArchiveQueries']+=int(not recent)
         try:items=search(q,key,domains,recent)
-        except Exception:stats['webErrors']+=1;continue
+        except Exception as exc:
+            stats['webErrors']+=1;errors[error_label(exc)]+=1
+            stats['webQueryOutcomes'].append(dict(query=q,results=0,candidateURLs=0,status=error_label(exc),scoped=bool(domains),recent=recent))
+            continue
         current=[]
         for item in items:
             stats['webResults']+=1
@@ -115,6 +152,9 @@ def discover(api,token,sources,stats):
                 else:stats['webDuplicateResults']+=1
             except (TypeError,ValueError,AttributeError):stats['webRejectedURLs']+=1;continue
         per_query.append(current)
+        stats['webQueryOutcomes'].append(dict(query=q,results=len(items),candidateURLs=len(current),status='ok',scoped=bool(domains),recent=recent))
+    stats['webErrorKinds']=dict(errors)
+    stats['webStatus']='search_error' if stats['webErrors']==stats['webQueries'] else ('partial' if stats['webErrors'] else ('candidates' if found else ('filtered' if stats['webResults'] else 'no_results')))
     stats['webSkipped']=stats['webRejectedURLs']+stats['webRejectedDomains']+stats['webRejectedTitles']+stats['webDuplicateResults']
     print('Tavily:',stats['webQueries'],'query,',stats['webResults'],'risultati,',stats['webRejectedDomains'],'domini esclusi,',stats['webRejectedTitles'],'titoli esclusi,',stats['webDuplicateResults'],'duplicati')
     # Bounded result fetching; equal opportunity for all scheduled queries.
@@ -134,4 +174,5 @@ def discover(api,token,sources,stats):
             stats['onlineAI']='ready'
         except Exception:stats['onlineAI']='fallback'
     stats['webPages']=len(pages)
+    print('Tavily stato:',stats['webStatus'],stats['webErrorKinds'])
     return pages

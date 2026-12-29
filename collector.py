@@ -17,8 +17,9 @@ from territori41 import locate
 from coverage42 import Health, error_kind, key as source_key
 from net42 import redirect_allowed, https_candidate, legacy_stem
 from improvements43 import AUDIT, challenge_page, archive_next, replace_aliases
+from improvements44 import alternate_sources, origin_family, portal_index_url, portal_document_url, js_shell
 
-UA='InterpelloGO/4.3.1 (public school notices; '+os.getenv('CRAWLER_CONTACT','contact via repository')+')'
+UA='InterpelloGO/4.4 (public school notices; '+os.getenv('CRAWLER_CONTACT','contact via repository')+')'
 ROME=ZoneInfo('Europe/Rome')
 CODE=re.compile(r'(?<![A-Za-z0-9])(?:[AB]-?0?\d{2}|[AB][A-Z][0-9][A-Z0-9]|[AB][A-Z][0-9]{2}|AAAA|EEEE|EEIL|EEEM|EEHN|ADAA|ADEE|ADMM|ADSS|AD0J|PPPP)(?![A-Za-z0-9])')
 NOTICE=re.compile(r'\binterpell[oi]\b|avviso.{0,80}supplenz',re.I)
@@ -28,13 +29,18 @@ GENERIC=re.compile(r'^(?:(?:procedure|avvisi|raccolta|elenco|sezione|portale) (?
 
 # Explicit alternative formulations: semantic suggestions never replace these
 # verifiable text signals when accepting a document.
-ALT_NOTICE=re.compile(r'(?i)(?:ricerca|reclutament\w*|disponibilit[aà]|manifestazion\w* di interesse|copertura|selezion\w*|conferiment\w*)[^.!?]{0,100}(?:docent\w*|insegnant\w*|supplenz\w*)|(?:docent\w*|insegnant\w*|supplenz\w*)[^.!?]{0,80}(?:ricerca|reclutament\w*|disponibilit[aà]|posti vacanti)')
+ALT_NOTICE=re.compile(r'(?i)(?:ricerca|reclutament\w*|disponibilit[aà]|manifestazion\w* di interesse|copertura|selezion\w*|conferiment\w*)[^.!?]{0,100}(?:docent\w*|insegnant\w*|supplenz\w*|personale ATA|assistente amministrativo|assistente tecnico|collaborator[ei] scolastic[oi])|(?:docent\w*|insegnant\w*|supplenz\w*|personale ATA|assistente amministrativo|assistente tecnico|collaborator[ei] scolastic[oi])[^.!?]{0,80}(?:ricerca|reclutament\w*|disponibilit[aà]|posti vacanti)')
 
 def candidate_title(title):
-    return len(title)>=12 and NOTICE.search(title) and not EXCLUDE.search(title) and not GENERIC.search(title)
+    return bool(len(title)>=12 and NOTICE.search(title) and not EXCLUDE.search(title) and not GENERIC.search(title))
 
 def alternate_title(title):
     return len(title)>=12 and bool(ALT_NOTICE.search(title)) and not EXCLUDE.search(title) and not GENERIC.search(title) and not old_title(title)
+
+ROLE_EVIDENCE=re.compile(r'(?i)personale ATA|assistente (?:amministrativo|tecnico)|collaborator[ei] scolastic|scuola (?:primaria|infanzia)|posto (?:comune|sostegno)')
+
+def evidence_role(text):
+    return bool(codes(text) or ROLE_EVIDENCE.search(text))
 
 def notice_evidence(text):
     return bool(NOTICE.search(text) or ALT_NOTICE.search(text))
@@ -181,7 +187,8 @@ def _date(s):
 
 def deadline_info(text):
     # Only explicit submission deadline labels; no contract-end dates or protocol dates.
-    patterns=[rf'(?i)\b(?:scadenza(?: (?:delle? )?(?:candidature|domande|istanze))?|scad\.|termine per (?:la )?(?:presentazione|invio)(?: delle? (?:domande|candidature))?)\s*[:–-]?\s*(?:il |del giorno )?(?P<date>{DATE})(?!\d)(?:\s+(?:(?:alle |ore )(?P<h>{HOUR})|(?P<clock>[01]?\d[:.,][0-5]\d|2[0-3][:.,][0-5]\d))(?![\d/]))?',
+    patterns=[rf'(?i)\b(?:scadenza(?: (?:delle? )?(?:candidature|domande|istanze|interpello))?|scad\.|termine per (?:la )?(?:presentazione|invio)(?: delle? (?:domande|candidature))?)\s*[:–-]?\s*(?:il |del giorno )?(?P<date>{DATE})(?!\d)(?:\s+(?:(?:alle |ore )(?P<h>{HOUR})|(?P<clock>[01]?\d[:.,][0-5]\d|2[0-3][:.,][0-5]\d))(?![\d/]))?',
+              rf'(?i)\bscadenza(?: (?:interpello|candidature|domande|istanze))?\s*[:–-]?\s*(?:alle |ore )(?P<h>{HOUR})\s+(?:del(?:\s+giorno)?|di|il)\s+(?P<date>{DATE})',
               rf'(?i)\bentro\s+(?:e non oltre\s+)?(?:le\s+)?ore\s+(?P<h>{HOUR})\s+(?:del(?:\s+giorno)?|di|il)\s+(?P<date>{DATE})',
               rf'(?i)\bentro\s+(?:e non oltre\s+)?(?:il(?:\s+giorno)?|la data del)\s+(?P<date>{DATE})(?:\s*(?:alle |ore )(?P<h>{HOUR}))?']
     # Ignore unrelated deadlines unless nearby language describes applications, or explicit label.
@@ -444,6 +451,9 @@ def national(src,client):
     return list(rows.values())[:1200]
 def parse_links(raw,url):
     soup=BeautifulSoup(raw,'html.parser'); out=[]; discover=[]; weak=[]; page_labels=[]; page_weak=[]
+    if b'javascript' in raw.lower() and js_shell(url,clean(soup.get_text(' ')),bool(soup.select('a[href]'))):
+        AUDIT.add('jsShellPages')
+        raise ValueError('Archivio richiede JavaScript')
     for a in soup.select('a[href]'):
         link=urldefrag(https_candidate(urljoin(url,a['href'])))[0]; title=clean(a.get_text(' ') or a.get('title','')).replace('_',' ')
         if not link.startswith('https://') or link==url:continue
@@ -454,25 +464,39 @@ def parse_links(raw,url):
             if not eligible_title(title):
                 from urllib.parse import unquote
                 name=clean(unquote(urlsplit(link).path.split('/')[-1]).replace('_',' ').replace('-',' '))
-                if NOTICE.search(name):title=name[:450]
+                if NOTICE.search(name) or alternate_title(name):title=name[:450]
         if EXCLUDE.search(title):continue
         tr=a.find_parent('tr')
         if tr is not None and (len(title)<12 or title.lower() in ('dettaglio','visualizza','documento','scarica')):
             context=clean(tr.get_text(' '))
             if notice_evidence(context) and not EXCLUDE.search(context): title=context[:450]
+        # Recover an article title next to a generic button; never infer a
+        # notice from the whole archive or from an unrelated card.
+        if len(title)<12 or title.lower() in ('leggi di più','leggi tutto','visualizza','dettaglio','scarica documento','scopri di più'):
+            card=a.find_parent(['article','li'])
+            if card is not None:
+                heading=card.find(['h2','h3','h4'])
+                context=clean(heading.get_text(' ')) if heading else ''
+                if eligible_title(context) and not old_title(context):title=context[:450]
         if candidate_title(title) and not old_title(title):out.append((link,title))
+        elif alternate_title(title) and urlsplit(link).netloc==urlsplit(url).netloc:
+            if not AI.ready:out.append((link,title))
+            elif len(weak)<80:weak.append((link,title))
         elif DISCOVER.search(title) and (urlsplit(link).netloc==urlsplit(url).netloc or urlsplit(link).hostname in ['nuvola.madisoft.it','www.portaleargo.it','madinterpello.portaleargo.it','web.spaggiari.eu','trasparenza-pa.net']):
             discover.append(link);page_labels.append((link,title+' '+urlsplit(link).path))
-        elif not AI.ready and urlsplit(link).netloc==urlsplit(url).netloc and alternate_title(title):
-            out.append((link,title))
         elif AI.ready and urlsplit(link).netloc==urlsplit(url).netloc:
-            if alternate_title(title) and len(weak)<80:weak.append((link,title))
-            elif len(title)>=8 and len(page_weak)<80 and re.search(r'(?i)personale|docent|reclut|pubblicazion|comunicazion|circolar|servizi|supplenz|lavoro',title+' '+urlsplit(link).path):
+            if len(title)>=8 and len(page_weak)<80 and re.search(r'(?i)personale|docent|reclut|pubblicazion|comunicazion|circolar|servizi|supplenz|lavoro',title+' '+urlsplit(link).path):
                 page_weak.append((link,title+' '+urlsplit(link).path))
     if AI.ready:
         # Thresholds are conservative pilot settings, not probabilities.
         scored=AI.scores('notice',[t for _,t in weak])
-        extras=[(u,t) for u,t in semantic_rank(weak) if scored.get(t[:700],(0.,0.))[0]>=0.44 and scored.get(t[:700],(0.,0.))[1]>=0.035][:4]
+        ranked=semantic_rank(weak)
+        semantic=[(u,t) for u,t in ranked if scored.get(t[:700],(0.,0.))[0]>=0.44 and scored.get(t[:700],(0.,0.))[1]>=0.035]
+        strong=[(u,t) for u,t in ranked if evidence_role(t) and (u,t) not in semantic]
+        # At most four, with strong evidence rescued even when the score is low.
+        extras=list(dict.fromkeys(strong[:2]+semantic+strong[2:]))[:4]
+        if not AI.ready:extras=ranked[:4]
+        AUDIT.add('aiWeakTitleCandidates',len(weak));AUDIT.add('aiStrongTitleRescued',sum(p in strong for p in extras))
         out+=extras;AI.extras(len(extras))
         page_scores=AI.scores('page',[t for _,t in page_labels+page_weak])
         new_pages=[(u,t) for u,t in page_weak if page_scores.get(t[:700],(0.,0.))[0]>=0.48 and page_scores.get(t[:700],(0.,0.))[1]>=0.06]
@@ -565,8 +589,8 @@ def office_documents(client, url, src, budget=None):
         label=clean(heading.get_text(' ')) if heading else ''
         # Only a self-contained, individually titled notice, not an archive,
         # list of multiple notices or redirect-only notice.
-        if eligible_title(label) and not old_title(label) and re.search(r'(?i)docent|supplenz',text):
-            if deadline_info(text)[0] and codes(label+' '+text):
+        if eligible_title(label) and not old_title(label) and notice_evidence(text) and re.search(r'(?i)docent|supplenz|personale ATA|assistente (?:amministrativo|tecnico)|collaborator[ei] scolastic',text):
+            if deadline_info(text)[0] and evidence_role(label+' '+text):
                 result.append((final,label,text))
     return result
 
@@ -615,7 +639,7 @@ def scan_office(src,client):
     # Reserve additional slots for deeper archive pages with no displacement of baseline.
     deep=candidate_queue([p for p in safe_links(deeper) if p[0] not in {u for u,_ in baseline}],3,1)
     remaining=[p for p in supplement if p[0] not in {u for u,_ in deep}]
-    queue=baseline+deep+candidate_queue(remaining,max(0,12-sum(candidate_title(t) for _,t in baseline+deep)),max(0,3-sum(not candidate_title(t) for _,t in baseline+deep)))
+    queue=baseline+deep+candidate_queue(remaining,max(0,12-sum(bool(candidate_title(t)) for _,t in baseline+deep)),max(0,3-sum(not candidate_title(t) for _,t in baseline+deep)))
     pdf_budget=[40]
     for link,title in queue:
         if link in seen:continue
@@ -623,29 +647,94 @@ def scan_office(src,client):
         try:items=office_documents(client,link,src,pdf_budget)
         except Exception as e:print('avviso ufficio non letto',link,str(e)[:100]);continue
         extra=not candidate_title(title)
+        if extra:AUDIT.add('aiAlternativeLinksRead')
         for doc,label,text in items:
             if doc in documents or doc_counts[extra]>=(8 if extra else 32):continue
             documents.add(doc);doc_counts[extra]+=1
-            if not notice_evidence(text) or not re.search(r'(?i)docent|supplenz|insegnant|personale ATA|collaborator[ei] scolastic',text):continue
-            if EXCLUDE.search(label) or old_title(label) or not deadline_info(text)[0]:continue
+            if not notice_evidence(text) or not re.search(r'(?i)docent|supplenz|insegnant|personale ATA|assistente (?:amministrativo|tecnico)|collaborator[ei] scolastic',text):
+                if extra:AUDIT.add('aiAlternativeRejectedEvidence')
+                continue
+            if EXCLUDE.search(label) or old_title(label) or not deadline_info(text)[0]:
+                if extra:AUDIT.add('aiAlternativeRejectedDeadlineOrTitle')
+                continue
             c=codes(label+' '+text)
-            if not c and not re.search(r'(?i)personale ATA|infanzia|primaria|sostegno|collaborator[ei] scolastic',text):continue
+            if not c and not re.search(r'(?i)personale ATA|infanzia|primaria|sostegno|assistente (?:amministrativo|tecnico)|collaborator[ei] scolastic',text):
+                if extra:AUDIT.add('aiAlternativeRejectedRole')
+                continue
             name=label if len(label)>8 and label.lower() not in ('download','scarica','documento') else ''
             if not c:
-                c=re.search(r'(?i)personale ATA|infanzia|primaria|sostegno|collaborator[ei] scolastic',text)[0]
+                c=re.search(r'(?i)personale ATA|infanzia|primaria|sostegno|assistente (?:amministrativo|tecnico)|collaborator[ei] scolastic',text)[0]
             headline='Interpello '+c+(' – '+name if name else '')
             r=qualify(src,doc,headline,text,c)
             if r:
-                if not candidate_title(title):
+                if extra:
+                    AUDIT.add('alternativeAccepted')
                     assessment=AI.document_score(text)
                     # Semantic scores are diagnostic; explicit source evidence decides.
-                    AI.accepted()
+                    if assessment is not None:AI.accepted()
                 rows.append(r)
+            elif extra:AUDIT.add('aiAlternativeRejectedQualification')
     print('Ufficio territoriale:',src['school'],len(seen),'articoli,',len(documents),'documenti,',len(rows),'avvisi')
+    return rows
+
+def scan_public_portal(src,client):
+    if not portal_index_url(src['url']):raise ValueError('Portale scolastico non autorizzato')
+    raw,url=client.get(src['url'])
+    if not portal_index_url(url):raise ValueError('Redirect portale fuori archivio scuola')
+    soup=BeautifulSoup(raw,'html.parser')
+    links={}
+    for a in soup.select('a[href]'):
+        link=urldefrag(urljoin(url,a['href']))[0]
+        if not portal_document_url(link):continue
+        context=''
+        for parent in a.parents:
+            if parent.name in ('html','body','main','[document]'):break
+            unique={urldefrag(urljoin(url,x['href']))[0] for x in parent.select('a[href]') if portal_document_url(urldefrag(urljoin(url,x['href']))[0])}
+            if len(unique)>1:break
+            txt=clean(parent.get_text(' '))
+            if len(txt)>3500:break
+            context=txt
+        day,exact=deadline_info(context)
+        now=datetime.now(ROME)
+        closed=bool(re.search(r'(?i)termine (?:di )?presentazione (?:della )?candidatura scaduto|interpello (?:revocato|annullato|chiuso)',context))
+        closed=closed or bool((exact and exact<=now.strftime('%Y-%m-%dT%H:%M')) or (day and day<now.date().isoformat()))
+        # Never let a duplicate with a closed status hide a potentially active card.
+        if link not in links or (links[link][0] and not closed):links[link]=(closed,context)
+    AUDIT.add('portalDocumentLinks',len(links))
+    if not links:
+        text=clean(soup.get_text(' '))
+        if js_shell(url,text,bool(soup.select('a[href]'))):raise ValueError('Archivio richiede JavaScript')
+        if re.search(r'(?i)nessun(?:[oa])? (?:interpello|risultato|pubblicazione)|\b0 risultati\b',text) and re.search(r'(?i)interpelli pubblicati',text):
+            AUDIT.add('portalEmpty');return []
+        raise ValueError('Archivio pubblico portale non riconosciuto')
+    candidates=[link for link,v in links.items() if not v[0]]
+    AUDIT.add('portalClosedSkipped',len(links)-len(candidates))
+    # Prefer displayed newest-first ordering, rotating only when beyond the cap.
+    if len(candidates)>10:
+        start=(int(time.time()//1800)*10)%len(candidates)
+        candidates=(candidates+candidates)[start:start+10]
+    rows=[]
+    for link in candidates:
+        try:
+            AUDIT.add('portalDocumentsAttempted')
+            raw,actual=client.get(link,8_000_000)
+            if not portal_document_url(actual) or not raw.startswith(b'%PDF-'):continue
+            t=pdf_text(raw)
+            if not notice_evidence(t) or not evidence_role(t) or not deadline_info(t)[0]:continue
+            # Explicit deadline, role and original document required; caption
+            # and dates in the index alone never qualify a notice.
+            if EXCLUDE.search(t[:300]):continue
+            r=qualify(src,actual,'Interpello – '+src['school']+' – '+(codes(t) or 'Supplenza'),t,codes(t))
+            if r:rows.append(r)
+        except Exception as e:
+            AUDIT.add('portalDocumentErrors');print('documento portale non letto',link,str(e)[:100])
+            if error_kind(str(e)) in ('challenge','403','429','robots'):break
+    AUDIT.add('portalRows',len(rows))
     return rows
 
 def scan(src):
     client=Client()
+    if src['kind']=='portal':return scan_public_portal(src,client)
     if src['kind']=='regional_info':
         client.get(src['url']);return []
     if src['kind']=='web':
@@ -676,21 +765,28 @@ def scan(src):
         seen.add(link)
         if not eligible_title(title) or old_title(title):continue
         if re.search(r'/docente/form/inserisci/|/candidatura(?:/|$)',urlsplit(link).path,re.I):continue
+        extra=not candidate_title(title)
         try:t=document_text(client,link)
         except Exception as e:print('documento non letto',link,str(e)[:100]);continue
-        if not notice_evidence(t) or not re.search(r'(?i)docent|insegnant|supplenz|candidatur|classe di concorso|reclutament|personale ATA|collaborator[ei] scolastic',t):continue
-        extra=not candidate_title(title)
+        if extra:AUDIT.add('aiAlternativeLinksRead')
+        if not notice_evidence(t) or not re.search(r'(?i)docent|insegnant|supplenz|candidatur|classe di concorso|reclutament|personale ATA|assistente (?:amministrativo|tecnico)|collaborator[ei] scolastic',t):
+            if extra:AUDIT.add('aiAlternativeRejectedEvidence')
+            continue
         # For newly discovered alternative formulations, require explicit class
         # and deadline evidence from the original text, and reject negative semantic matches.
         if extra:
-            if not codes(title+' '+t) or not deadline_info(t)[0]:continue
+            if not evidence_role(t):AUDIT.add('aiAlternativeRejectedRole');continue
+            if not deadline_info(t)[0]:AUDIT.add('aiAlternativeRejectedDeadlineOrTitle');continue
             assessment=AI.document_score(t)
             # Do not veto an otherwise qualified notice solely on semantic similarity.
         pub=re.search(r'Pubblicazione avviso: (\d{2}/\d{2}/\d{4})',t)
         r=qualify(src,link,title,t,published=pub[1] if pub else '')
         if r:
             rows.append(r)
-            if extra:AI.accepted()
+            if extra:
+                AUDIT.add('alternativeAccepted')
+                if assessment is not None:AI.accepted()
+        elif extra:AUDIT.add('aiAlternativeRejectedQualification')
     return rows
 
 def clean_school_sources(schools):
@@ -756,8 +852,8 @@ def source_list():
     HEALTH=Health()
     turn=int(os.getenv('GITHUB_RUN_NUMBER') or int(time.time()//1800))
     base=read_sources('sources.csv') or read_sources('sources_reference.csv')
-    curated=read_sources('uffici41.csv')+read_sources('fonti42.csv')+read_sources('fonti43.csv')
-    aliases=read_sources('aliases43.csv')
+    curated=read_sources('uffici41.csv')+read_sources('fonti42.csv')+read_sources('fonti43.csv')+read_sources('fonti44.csv')
+    aliases=read_sources('aliases43.csv')+read_sources('aliases44.csv')
     base,base_replaced=replace_aliases(base,aliases)
     # Preserve the MIM registry and manually configured URLs; normalise geography.
     def normalized(s):
@@ -796,13 +892,26 @@ def source_list():
     info=[s for s in all_fixed if s['kind']=='regional_info' and HEALTH.due(s)]
     for s in sorted(info,key=lambda s:HEALTH.order(s,turn))[:2]:selected[source_key(s['url'])]=s
     extra=[s for s in all_fixed if source_key(s['url']) not in selected and HEALTH.due(s)]
-    for s in sorted(extra,key=lambda s:(not HEALTH.productive(s),HEALTH.order(s,turn)))[:8]:
-        selected[source_key(s['url'])]=s
+    recovery=[]
+    focus=['Emilia Romagna']+sorted(HEALTH.missed_regions()-{'Emilia Romagna'})
+    for region in focus:
+        if len(recovery)>=3:break
+        pool=[s for s in extra if s['region']==region and s['kind'] in ('html','portal')]
+        chosen=alternate_sources(pool,[],HEALTH,min(2 if region=='Emilia Romagna' else 1,3-len(recovery)),[s for s in selected.values() if s['region']==region])
+        for item in chosen:selected[source_key(item['url'])]=item;recovery.append(item)
+    extra=[s for s in extra if source_key(s['url']) not in selected]
+    # At most half the remaining curated slots favor recent productive sources,
+    # leaving new and less-recently checked archives a chance.
+    spare=8-len(recovery)
+    hot=sorted([s for s in extra if HEALTH.productive(s)],key=lambda s:HEALTH.order(s,turn))[:spare//2]
+    for item in hot:selected[source_key(item['url'])]=item
+    for item in sorted([s for s in extra if source_key(s['url']) not in selected],key=lambda s:HEALTH.order(s,turn))[:spare-len(hot)]:
+        selected[source_key(item['url'])]=item
     n=max(1,min(60,int(os.getenv('BATCH_SIZE','60'))))
     batch=HEALTH.school_batch(schools,n,turn,region_name)
     for s in batch:selected[source_key(s['url'])]=s
     FALLBACKS=[s for s in all_fixed+schools if source_key(s['url']) not in selected and HEALTH.due(s)]
-    PLAN=dict(registryRows=len(raw),registryValid=len(schools),legacyRetired=len(legacy),schoolBatch=len(batch),curatedSources=len(all_fixed),aliasesApplied=base_replaced+registry_replaced,aliasesAvailable=len(aliases))
+    PLAN=dict(registryRows=len(raw),registryValid=len(schools),legacyRetired=len(legacy),schoolBatch=len(batch),curatedSources=len(all_fixed),aliasesApplied=base_replaced+registry_replaced,aliasesAvailable=len(aliases),recoveryAnchors=len(recovery),recoveryRegions=sorted({s['region'] for s in recovery}))
     print('Anagrafica:',len(raw),'URL in rotazione:',len(schools),'selezionati:',len(batch),'legacy con equivalente moderno:',len(legacy))
     if not raw:print('ATTENZIONE: manca schools.csv o è vuoto; attive le fonti regionali curate')
     return list(selected.values())
@@ -819,7 +928,7 @@ def main():
         r=requests.post(api+path,json=body,headers={'Authorization':'Bearer '+token},timeout=30,allow_redirects=False)
         if r.status_code!=200:raise ValueError('Worker HTTP '+str(r.status_code))
         return r.json()
-    web={}
+    web={'webStatus':'dry_run'} if dry else {}
     if not dry:
         try:
             for url in post('/sources',{}).get('urls',[]):
@@ -834,6 +943,7 @@ def main():
             sources.extend(p for p in pages if p['url'] not in seen)
         except Exception as e:
             web['webErrors']=web.get('webErrors',0)+1
+            web['webStatus']='collector_error'
             print('Ricerca web non disponibile',type(e).__name__)
     # Results from online discovery also respect a previous robots/TLS/DNS backoff.
     if HEALTH:
@@ -892,27 +1002,30 @@ def main():
         if HEALTH:
             missed=set(REGIONS)-set(regions([s for s in completed if s['kind']!='regional_info']))
             tried={source_key(s['url']) for s in sources}
-            failed_hosts={urlsplit(s['url']).netloc for s in sources if s not in completed}
+            failed_sources=[s for s in sources if s not in completed]
+            secondary=[]
             for region in sorted(missed):
-                options=[s for s in FALLBACKS if s['region']==region and s['kind']!='regional_info' and source_key(s['url']) not in tried and urlsplit(s['url']).netloc not in failed_hosts]
-                if options:
-                    chosen=min(options,key=lambda s:(s['kind']!='office',HEALTH.order(s)))
-                    fallback.append(chosen);tried.add(source_key(chosen['url']))
-                    if region=='Trentino Alto Adige':
-                        alternatives=[s for s in options if urlsplit(s['url']).netloc!=urlsplit(chosen['url']).netloc]
-                        if alternatives:fallback.append(min(alternatives,key=lambda s:(s['kind']!='office',HEALTH.order(s))))
-            fallback=fallback[:10]
+                options=[s for s in FALLBACKS if s['region']==region and source_key(s['url']) not in tried]
+                picks=alternate_sources(options,failed_sources,HEALTH,2,[s for s in sources if s['region']==region])
+                if picks:
+                    fallback.append(picks[0]);tried.add(source_key(picks[0]['url']))
+                    if len(picks)>1:secondary.append(picks[1])
+            # First give each missing region one opportunity; then a second
+            # independent origin, capped at ten total fallback attempts.
+            fallback=(fallback+secondary)[:10]
             byhost={}
             for s in fallback:byhost.setdefault(urlsplit(s['url']).netloc,[]).append(s)
             for result in pool.map(group,byhost.values()):consume(result)
             sources.extend(fallback)
-    if HEALTH and not dry:HEALTH.save()
+    if HEALTH and not dry:
+        HEALTH.mark_regions(regions([s for s in sources if s['kind']!='regional_info']),regions([s for s in completed if s['kind']!='regional_info']))
+        HEALTH.save()
     values=deduplicate_content(list(rows.values())); stats=dict(ok=ok,failed=failed,rows=len(values),configured=len(sources),qualityVersion=2,withDeadline=sum(bool(r['deadline']) for r in values),withCodes=sum(bool(r['codes']) for r in values),withDeadlineDay=sum(bool(r.get('deadlineDay')) for r in values));stats.update(AI.stats());stats.update(web);stats["contacts"]=sum(bool(r.get("email")) for r in values);stats['duplicatesRemoved']=len(rows)-len(values)
     information=[s for s in completed if s['kind']=='regional_info']
     completed=[s for s in completed if s['kind']!='regional_info']
-    stats.update({k:0 for k in ('nationalChallenge','nationalFetchErrors','nationalTableRows','nationalExplicitEmpty','nationalDetailsAttempted','nationalDetailsRecognized','nationalDetailErrors','nationalUnknownMarkup','nationalRows','officeArchivePages','webQualifiedRows','webPagesRead','webPagesFailed','webPagesSuppressed')})
+    stats.update({k:0 for k in ('nationalChallenge','nationalFetchErrors','nationalTableRows','nationalExplicitEmpty','nationalDetailsAttempted','nationalDetailsRecognized','nationalDetailErrors','nationalUnknownMarkup','nationalRows','officeArchivePages','webQualifiedRows','webPagesRead','webPagesFailed','webPagesSuppressed','portalDocumentLinks','portalClosedSkipped','portalDocumentsAttempted','portalDocumentErrors','portalRows','portalEmpty','jsShellPages','aiWeakTitleCandidates','aiStrongTitleRescued','aiAlternativeLinksRead','aiAlternativeRejectedEvidence','aiAlternativeRejectedRole','aiAlternativeRejectedDeadlineOrTitle','aiAlternativeRejectedQualification','alternativeAccepted')})
     stats.update(AUDIT.snapshot())
-    stats.update(collectorVersion='4.3.1',regionsPlanned=len(regions(sources)),regionsRead=len(regions(completed)),
+    stats.update(collectorVersion='4.4',regionsPlanned=len(regions(sources)),regionsRead=len(regions(completed)),
         informationSourcesRead=len(information),regionsInformationRead=regions(information),sourcesWithNotices=len(productive),noticeRegions=regions(values),noticeRegionsCount=len(regions(values)),
         provincesRead=len({(region_name(s.get('region','')),s['province'].casefold()) for s in completed if s.get('province') and region_name(s.get('region',''))}),
         officesRead=sum(s['kind']=='office' for s in completed),failures=errors,
