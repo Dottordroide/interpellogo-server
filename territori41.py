@@ -9,6 +9,7 @@ def locate(src,text):
     if src.get('kind') not in ('web','office') or (src.get('kind')=='web' and src.get('province')):
         return src
     prefixes=set(re.findall(r'(?i)\b([a-z]{2})(?:ic|is|ee|mm|ps|pc|pm|td|tf|ri|rc|rh|sl|ta|ct|aa|vc|sd)[0-9][a-z0-9]{5}(?=@(?:pec\.)?istruzione\.it\b)',text))
+    prefixes.update(re.findall(r'(?i)\b(?:codice\s+(?:meccanografico|istituto|scuola)|istituto\s+scolastico)\s*[:–-]?\s*([a-z]{2})(?:ic|is|ee|mm|ps|pc|pm|td|tf|ri|rc|rh|sl|ta|ct|aa|vc|sd)[0-9][a-z0-9]{5}\b',text))
     areas={AREAS[p.upper()] for p in prefixes if p.upper() in AREAS}
     if len(areas)==1:
         region,province=areas.pop()

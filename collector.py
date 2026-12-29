@@ -14,8 +14,10 @@ from semantic_ai import AI
 from candidature import contacts
 from discovery import discover
 from territori41 import locate
+from coverage42 import Health, error_kind, key as source_key
+from net42 import redirect_allowed, https_candidate, legacy_stem
 
-UA='InterpelloGO/1.0 (public school notices; '+os.getenv('CRAWLER_CONTACT','contact via repository')+')'
+UA='InterpelloGO/4.2 (public school notices; '+os.getenv('CRAWLER_CONTACT','contact via repository')+')'
 ROME=ZoneInfo('Europe/Rome')
 CODE=re.compile(r'(?<![A-Za-z0-9])(?:[AB]-?0?\d{2}|[AB][A-Z][0-9][A-Z0-9]|[AB][A-Z][0-9]{2}|AAAA|EEEE|EEIL|EEEM|EEHN|ADAA|ADEE|ADMM|ADSS|AD0J|PPPP)(?![A-Za-z0-9])')
 NOTICE=re.compile(r'\binterpell[oi]\b|avviso.{0,80}supplenz',re.I)
@@ -76,6 +78,7 @@ def old_title(title):
 def public(url):
     u=urlsplit(url)
     if u.scheme!='https' or not u.hostname or u.username or u.password or u.port not in (None,443): raise ValueError('URL non HTTPS pubblico')
+    if not re.fullmatch(r'[a-zA-Z0-9.-]+',u.hostname) or len(url)>2500:raise ValueError('Host non valido')
     for x in socket.getaddrinfo(u.hostname,443):
         if not ipaddress.ip_address(x[4][0]).is_global: raise ValueError('IP non pubblico')
     return urldefrag(url)[0]
@@ -83,52 +86,77 @@ def public(url):
 class Client:
     # Shared for this process: avoid repeating forbidden robots requests from
     # many different school sources; also pace cross-source requests per origin.
-    _robots={}; _robot_errors={}; _last={}; _locks={}; _guard=Lock()
+    _robots={}; _robot_errors={}; _last={}; _locks={}; _raw_locks={}; _canonical={}; _guard=Lock()
     def __init__(self):
         self.robots=self._robots; self.last=self._last; self.calls=0
     @classmethod
     def origin_lock(cls,root):
         with cls._guard:
             return cls._locks.setdefault(root,Lock())
+    @classmethod
+    def raw_lock(cls,root):
+        with cls._guard:return cls._raw_locks.setdefault(root,Lock())
     def raw(self,url,maxbytes):
-        for _ in range(4):
-            url=public(url); origin=urlsplit(url).netloc
-            time.sleep(max(0,1.0-(time.monotonic()-self.last.get(origin,0))))
-            self.last[origin]=time.monotonic(); self.calls+=1
-            with requests.get(url,headers={'User-Agent':UA},timeout=(7,12),allow_redirects=False,stream=True) as r:
-                if r.is_redirect:
-                    target=urljoin(url,r.headers['Location'])
-                    if urlsplit(target).netloc!=urlsplit(url).netloc: raise ValueError('Redirect altro host: configurare URL finale')
-                    url=target; continue
-                if r.status_code==404:return None,url
-                r.raise_for_status(); data=bytearray()
-                for chunk in r.iter_content(16384):
-                    data.extend(chunk)
-                    if len(data)>maxbytes: raise ValueError('Documento troppo grande')
-                return bytes(data),url
-        raise ValueError('Troppi redirect')
+        url=public(url)
+        with self.raw_lock(urlsplit(url).netloc):
+            return self._raw_locked(url,maxbytes)
+    def _raw_locked(self,url,maxbytes):
+        # One HTTP transaction: redirect is returned to the caller BEFORE following.
+        url=public(url); origin=urlsplit(url).netloc
+        time.sleep(max(0,1.0-(time.monotonic()-self.last.get(origin,0))))
+        self.last[origin]=time.monotonic(); self.calls+=1
+        with requests.get(url,headers={'User-Agent':UA},timeout=(7,12),allow_redirects=False,stream=True) as r:
+            if r.is_redirect:return None,urljoin(url,r.headers['Location'])
+            if r.status_code==404:return None,url
+            r.raise_for_status(); data=bytearray()
+            for chunk in r.iter_content(16384):
+                data.extend(chunk)
+                if len(data)>maxbytes:raise ValueError('Documento troppo grande')
+            return bytes(data),url
+    def _robots_for(self,root):
+        # The target origin has its own policy; do not assume permission based on the old site.
+        if root in self._robot_errors:
+            raise ValueError('robots.txt non disponibile (cache del ciclo): '+self._robot_errors[root])
+        if root not in self.robots:
+            try:
+                raw,final=self.raw(root+'/robots.txt',250000)
+                seen={root+'/robots.txt'}; previous=root+'/robots.txt'
+                for _ in range(3):
+                    if final==previous:break
+                    if final in seen or not redirect_allowed(previous,final) or urlsplit(final).path!='/robots.txt':
+                        raise ValueError('redirect robots.txt non autorizzato')
+                    seen.add(final);previous=public(final)
+                    raw,final=self.raw(previous,250000)
+                if final!=previous:raise ValueError('redirect robots.txt multiplo')
+                rp=RobotFileParser();rp.parse(raw.decode('utf-8','replace').splitlines() if raw else [])
+                self.robots[root]=rp
+            except Exception as e:
+                self._robot_errors[root]=str(e)[:160]
+                raise
+        return self.robots[root]
     def get(self,url,maxbytes=3_000_000):
-        url=public(url); u=urlsplit(url); root=f'{u.scheme}://{u.netloc}'
-        with self.origin_lock(root):
-            if root in self._robot_errors:
-                raise ValueError('robots.txt non disponibile (cache del ciclo): '+self._robot_errors[root])
-            if root not in self.robots:
-                try:
-                    raw,_=self.raw(root+'/robots.txt',250000)
-                    rp=RobotFileParser(); rp.parse(raw.decode('utf-8','replace').splitlines() if raw else [])
-                    self.robots[root]=rp
-                except Exception as e:
-                    self._robot_errors[root]=str(e)[:160]
-                    raise
-            rp=self.robots[root]
-            if not rp.can_fetch('InterpelloGO',url): raise ValueError('robots.txt non consente')
-            delay=rp.crawl_delay('InterpelloGO') or rp.crawl_delay('*') or 1
-            if delay>15: raise ValueError('crawl-delay troppo alto per pilot')
-            time.sleep(max(0,delay-(time.monotonic()-self.last.get(u.netloc,0))))
-            data,final=self.raw(url,maxbytes)
-            if urlsplit(final).netloc!=u.netloc: raise ValueError('Redirect verso altro host: configurarlo esplicitamente')
-            if data is None: raise ValueError('404')
-            return data,final
+        url=public(https_candidate(url)); initial=url; visited=set()
+        for _ in range(5):
+            if url in visited:raise ValueError('Ciclo redirect')
+            visited.add(url)
+            u=urlsplit(url);root=f'{u.scheme}://{u.netloc}'
+            with self.origin_lock(root):
+                rp=self._robots_for(root)
+                if not rp.can_fetch('InterpelloGO',url):raise ValueError('robots.txt non consente')
+                delay=rp.crawl_delay('InterpelloGO') or rp.crawl_delay('*') or 1
+                rate=rp.request_rate('InterpelloGO') or rp.request_rate('*')
+                if rate and rate.requests:delay=max(delay,rate.seconds/rate.requests)
+                if delay>15:raise ValueError('crawl-delay troppo alto per pilot')
+                time.sleep(max(0,delay-(time.monotonic()-self.last.get(u.netloc,0))))
+                data,final=self.raw(url,maxbytes)
+            if final!=url:
+                if not redirect_allowed(url,final):raise ValueError('Redirect altro host non autorizzato')
+                url=public(final);continue
+            if data is None:raise ValueError('404')
+            if url!=initial:
+                with self._guard:self._canonical[initial]=url
+            return data,url
+        raise ValueError('Troppi redirect')
 
 def clean(s):return ' '.join(s.split())
 def codes(s):
@@ -150,7 +178,7 @@ def _date(s):
 
 def deadline_info(text):
     # Only explicit submission deadline labels; no contract-end dates or protocol dates.
-    patterns=[rf'(?i)\b(?:scadenza|termine per (?:la )?(?:presentazione|invio)(?: delle? (?:domande|candidature))?)\s*[:–-]?\s*(?:il |del giorno )?(?P<date>{DATE})(?!\d)(?:\s+(?:(?:alle |ore )(?P<h>{HOUR})|(?P<clock>[01]?\d[:.,][0-5]\d|2[0-3][:.,][0-5]\d))(?![\d/]))?',
+    patterns=[rf'(?i)\b(?:scadenza|scad\.|termine per (?:la )?(?:presentazione|invio)(?: delle? (?:domande|candidature))?)\s*[:–-]?\s*(?:il |del giorno )?(?P<date>{DATE})(?!\d)(?:\s+(?:(?:alle |ore )(?P<h>{HOUR})|(?P<clock>[01]?\d[:.,][0-5]\d|2[0-3][:.,][0-5]\d))(?![\d/]))?',
               rf'(?i)\bentro\s+(?:e non oltre\s+)?(?:le\s+)?ore\s+(?P<h>{HOUR})\s+(?:del(?:\s+giorno)?|di|il)\s+(?P<date>{DATE})',
               rf'(?i)\bentro\s+(?:e non oltre\s+)?(?:il(?:\s+giorno)?|la data del)\s+(?P<date>{DATE})(?:\s*(?:alle |ore )(?P<h>{HOUR}))?']
     # Ignore unrelated deadlines unless nearby language describes applications, or explicit label.
@@ -158,7 +186,7 @@ def deadline_info(text):
     for pat in patterns:
         for m in re.finditer(pat,text):
             nearby=text[max(0,m.start()-160):min(len(text),m.end()+80)]
-            if not re.match(r'(?i)scadenza|termine per',m.group()) and not re.search(r'(?i)candidatur|domand|disponibilit|istanza|presentazion',nearby):continue
+            if not re.match(r'(?i)scadenza|scad\.|termine per',m.group()) and not re.search(r'(?i)candidatur|domand|disponibilit|istanza|presentazion',nearby):continue
             if re.search(r'(?i)presa di servizio|accettazione', text[max(0,m.start()-35):m.start()]):continue
             try:
                 d=_date(m['date']); h=m['h'] or m.groupdict().get('clock'); date=d.date().isoformat()
@@ -193,7 +221,8 @@ def qualify(src,url,title,text,explicit_codes='',published=''):
     preventive=bool(re.search(r'(?i)interpell.{0,45}preventiv|preventiv.{0,45}interpell',title+' '+text[:500]))
     if not day and not recent and not (current and preventive):return None
     if len(text)<40 and not day:return None
-    src=locate(src,text)
+    src=locate(src,title+' '+text)
+    src=dict(src,region=region_name(src.get('region','')))
     r=row(src,url,title,'',explicit_codes or codes(title+' '+text))
     r.update(contacts(text))
     r['deadline']=exact; r['deadlineDay']=day
@@ -211,8 +240,11 @@ def qualify(src,url,title,text,explicit_codes='',published=''):
 
 REGIONS = ('Abruzzo','Basilicata','Calabria','Campania','Emilia Romagna','Friuli Venezia Giulia','Lazio','Liguria','Lombardia','Marche','Molise','Piemonte','Puglia','Sardegna','Sicilia','Toscana','Trentino Alto Adige','Umbria',"Valle d'Aosta",'Veneto')
 def region_name(value):
-    norm=lambda x: re.sub(r"[^a-z]",'',x.lower())
-    return next((r for r in REGIONS if norm(r)==norm(value)), '')
+    norm=lambda x: re.sub(r"[^a-z]",'',str(x or '').lower())
+    value=norm(value)
+    aliases={'valledaostavalledaoste':"Valle d'Aosta",'trentinoaltoadigesdtirol':'Trentino Alto Adige','trentinoaltoadigeautonomo':'Trentino Alto Adige'}
+    if value in aliases:return aliases[value]
+    return next((r for r in REGIONS if norm(r)==value), '')
 
 def national_detail(raw, url, published=''):
     soup=BeautifulSoup(raw,'html.parser')
@@ -349,12 +381,13 @@ def national(src,client):
 def parse_links(raw,url):
     soup=BeautifulSoup(raw,'html.parser'); out=[]; discover=[]; weak=[]; page_labels=[]; page_weak=[]
     for a in soup.select('a[href]'):
-        link=urldefrag(urljoin(url,a['href']))[0]; title=clean(a.get_text(' ') or a.get('title',''))
+        link=urldefrag(https_candidate(urljoin(url,a['href'])))[0]; title=clean(a.get_text(' ') or a.get('title','')).replace('_',' ')
         if not link.startswith('https://') or link==url:continue
+        if re.search(r'/docente/form/inserisci/|/candidatura(?:/|$)',urlsplit(link).path,re.I):continue
         # Filenames commonly use underscores instead of spaces. Keep links unchanged.
         if re.search(r'\.pdf(?:\?|$)',link,re.I):
             title=clean(title.replace('_',' '))
-            if len(title)<10 or title.lower() in ('scarica documento','scarica allegato','download pdf'):
+            if not eligible_title(title):
                 from urllib.parse import unquote
                 name=clean(unquote(urlsplit(link).path.split('/')[-1]).replace('_',' ').replace('-',' '))
                 if NOTICE.search(name):title=name[:450]
@@ -362,7 +395,7 @@ def parse_links(raw,url):
         tr=a.find_parent('tr')
         if tr is not None and (len(title)<12 or title.lower() in ('dettaglio','visualizza','documento','scarica')):
             context=clean(tr.get_text(' '))
-            if NOTICE.search(context) and not EXCLUDE.search(context): title=context[:450]
+            if notice_evidence(context) and not EXCLUDE.search(context): title=context[:450]
         if candidate_title(title) and not old_title(title):out.append((link,title))
         elif DISCOVER.search(title) and (urlsplit(link).netloc==urlsplit(url).netloc or urlsplit(link).hostname in ['nuvola.madisoft.it','www.portaleargo.it','madinterpello.portaleargo.it','web.spaggiari.eu','trasparenza-pa.net']):
             discover.append(link);page_labels.append((link,title+' '+urlsplit(link).path))
@@ -427,7 +460,7 @@ def document_text(client,url):
         try:t+=' Pubblicazione avviso: '+datetime.fromisoformat(value.replace('Z','+00:00')).strftime('%d/%m/%Y')
         except ValueError:pass
     # only follow unambiguous linked notice PDFs, not forms or attachments in bulk
-    links=[urljoin(final,a['href']) for a in main.select('a[href]') if re.search(r'\.pdf(?:\?|$)',a['href'],re.I) and not re.search(r'modulo|fac.simile|modello|allegato [ab]\b|domanda',a.get_text(' ')+' '+a['href'],re.I)]
+    links=[https_candidate(urljoin(final,a['href'])) for a in main.select('a[href]') if re.search(r'\.pdf(?:\?|$)',a['href'],re.I) and not re.search(r'modulo|fac.simile|modello|allegato [ab]\b|domanda',a.get_text(' ')+' '+a['href'],re.I)]
     unique=list(dict.fromkeys(links)); primary=[l for l in unique if NOTICE.search(l)]
     for link in (primary[:2] if primary else unique if len(unique)==1 else []):
         try:
@@ -445,8 +478,9 @@ def office_documents(client, url, src):
     main=soup.select_one('.entry-content,.wp-block-post-content,article,main,#content') or soup
     links={}
     for a in main.select('a[href]'):
-        link=urldefrag(urljoin(final,a['href']))[0]; label=clean(a.get_text(' '))
-        if urlsplit(link).netloc!=urlsplit(final).netloc or not re.search(r'\.pdf(?:\?|$)',link,re.I):continue
+        link=urldefrag(https_candidate(urljoin(final,a['href'])))[0]; label=clean(a.get_text(' '))
+        if not re.search(r'\.pdf(?:\?|$)',link,re.I):continue
+        if urlsplit(link).netloc!=urlsplit(final).netloc and not (urlsplit(link).hostname or '').endswith(('.edu.it','.gov.it')):continue
         if re.search(r'(?i)manuale|fac.simile|modello|informativa|modulo|istruzioni',label+' '+link):continue
         links.setdefault(link,label)
     result=[]
@@ -455,7 +489,7 @@ def office_documents(client, url, src):
             data,actual=client.get(link,8_000_000)
             if data.startswith(b'%PDF-'):result.append((actual,label,pdf_text(data)))
         except Exception as e:print('allegato ufficio non letto',link,str(e)[:100])
-    if not links:
+    if not result:
         annotate_links(main,final)
         text=clean(main.get_text(' '))[:16000]
         heading=soup.select_one('h1') or main.select_one('h2')
@@ -467,10 +501,30 @@ def office_documents(client, url, src):
                 result.append((final,label,text))
     return result
 
+def office_index_links(raw,url):
+    # Some territorial lists label links only by class of competition and school.
+    # This is a candidate queue, never evidence of a valid notice by itself.
+    if not re.search(r'interpell',urlsplit(url).path,re.I):return []
+    soup=BeautifulSoup(raw,'html.parser'); result=[]
+    main=soup.select_one('.entry-content,.wp-block-post-content,article,main,#content') or soup
+    for a in main.select('a[href]'):
+        link=urldefrag(https_candidate(urljoin(url,a['href'])))[0]
+        if not link.startswith('https://') or link==url:continue
+        if not (urlsplit(link).netloc==urlsplit(url).netloc or (urlsplit(link).hostname or '').endswith(('.edu.it','.gov.it'))):continue
+        label=clean(a.get_text(' ')).replace('_',' ')
+        tr=a.find_parent('tr')
+        context=clean(tr.get_text(' ')) if tr else label
+        if len(context)<8 or EXCLUDE.search(context) or old_title(context):continue
+        if re.search(r'(?i)modulo|fac.simile|modello|graduatori|regolamento|candidatura(?:/|$)',label+' '+urlsplit(link).path):continue
+        if not codes(context) and not re.search(r'(?i)personale ATA|assistente amministrativo|collaborator[ei] scolastic|scuola primaria|scuola infanzia',context):continue
+        result.append((link,'Interpello '+context[:400]))
+    return list(dict.fromkeys(result))[:40]
+
 def scan_office(src,client):
     raw,url=client.get(src['url']); found,_=parse_links(raw,url)
+    found+=office_index_links(raw,url)
     rows=[]; seen=set(); documents=set(); doc_counts={False:0,True:0}
-    local=[(u,t) for u,t in found if urlsplit(u).netloc==urlsplit(url).netloc]
+    local=[(u,t) for u,t in found if urlsplit(u).netloc==urlsplit(url).netloc or (urlsplit(u).hostname or '').endswith(('.edu.it','.gov.it'))]
     for link,title in candidate_queue(local,8,2):
         if link in seen:continue
         seen.add(link)
@@ -550,7 +604,7 @@ def clean_school_sources(schools):
         try:
             u=urlsplit(r.get('url','')); host=(u.hostname or '').lower()
             if u.scheme!='https' or not host or u.username or u.password or u.port not in (443,None):continue
-            if not re.fullmatch(r'[a-z0-9.-]+',host) or '.' not in host or re.search(r'\.(?:it|org|com|net|eu)-www\.',host):continue
+            if not re.fullmatch(r'[a-z0-9.-]+',host) or '.' not in host or any(not part or part.startswith('-') or part.endswith('-') or len(part)>63 for part in host.split('.')) or re.search(r'\.(?:it|org|com|net|eu)-www\.',host):continue
             if not r.get('region') or not r.get('province'):continue
             key=(host.removeprefix('www.'),u.path.rstrip('/'),u.query)
             result.setdefault(key,r)
@@ -595,37 +649,62 @@ def regional_batch(schools,n,turn):
             if len(selected)>=target:break
     return list(selected.values())
 
+def read_sources(path):
+    if not Path(path).exists():return []
+    with open(path,encoding='utf-8-sig',newline='') as f:return list(csv.DictReader(f))
+
+HEALTH=None
+FALLBACKS=[]
+PLAN={}
 def source_list():
-    with open('sources.csv',encoding='utf-8-sig',newline='') as f: base=list(csv.DictReader(f))
+    global HEALTH,FALLBACKS,PLAN
+    HEALTH=Health()
     turn=int(os.getenv('GITHUB_RUN_NUMBER') or int(time.time()//1800))
-    with open('uffici41.csv',encoding='utf-8-sig',newline='') as f: offices=list(csv.DictReader(f))
-    # Limit extra office requests per cycle.
-    base.extend(offices[turn%2::2])
-    p=Path('schools.csv')
-    if p.exists():
-        with p.open(encoding='utf-8-sig',newline='') as f: raw=list(csv.DictReader(f))
-        schools=clean_school_sources(raw)
-        fixed={x['url'].rstrip('/') for x in base}
-        schools=[s for s in schools if s['url'].rstrip('/') not in fixed]
-        # Retire legacy school domains only if a matching edu.it URL exists.
-        modern={urlsplit(s['url']).hostname.removeprefix('www.').removesuffix('.edu.it')
-                for s in schools if urlsplit(s['url']).hostname.endswith('.edu.it')}
-        def legacy(s):
-            host=urlsplit(s['url']).hostname.removeprefix('www.')
-            return host.endswith('.gov.it') and host[:-7] in modern and not urlsplit(s['url']).path.strip('/')
-        schools=[s for s in schools if not legacy(s)]
-        n=max(1,min(60,int(os.getenv('BATCH_SIZE','20'))))
-        batch=regional_batch(schools,n,turn)
-        print('Anagrafica:',len(raw),'URL in rotazione:',len(schools),'selezionati:',len(batch))
-        if not batch:print('ATTENZIONE: nessuna scuola valida nel CSV')
-        base.extend(batch)
-    else:print('ATTENZIONE: manca schools.csv')
-    return list({r['url']:r for r in base}.values())
+    base=read_sources('sources.csv') or read_sources('sources_reference.csv')
+    curated=read_sources('uffici41.csv')+read_sources('fonti42.csv')
+    # Preserve the MIM registry and manually configured URLs; normalise geography.
+    def normalized(s):
+        return dict(s,region=region_name(s.get('region','')),kind='office' if s.get('kind')=='html' and re.match(r'^US[TRP]\b|^ATP\b',s.get('school',''),re.I) else s.get('kind','html'))
+    all_fixed=list({source_key(s['url']):normalized(s) for s in base+curated}.values())
+    fixed_keys={source_key(s['url']) for s in all_fixed}
+    raw=read_sources('schools.csv')
+    schools=clean_school_sources(raw)
+    # A legacy domain is retired only if the corresponding modern school exists in the registry.
+    modern={legacy_stem(s['url']) for s in schools+all_fixed if (urlsplit(s['url']).hostname or '').endswith('.edu.it')}
+    legacy=[s for s in schools if (urlsplit(s['url']).hostname or '').endswith('.gov.it') and legacy_stem(s['url']) in modern and not urlsplit(s['url']).path.strip('/')]
+    legacy_keys={source_key(s['url']) for s in legacy}
+    schools=[dict(s,region=region_name(s['region'])) for s in schools if source_key(s['url']) not in fixed_keys|legacy_keys and region_name(s['region'])]
+    selected={}
+    # Main configured national and office/school sources are preserved, with temporary cooldown.
+    for s in base:
+        s=normalized(s)
+        if HEALTH.due(s):selected[source_key(s['url'])]=s
+    # Ensure one anchor per region, even if MIM CSV has no schools in that region.
+    # Rotate other curated sources to expand provincial coverage without increasing by all sources at once.
+    for region in REGIONS:
+        if any(s['region']==region for s in selected.values()):continue
+        options=[s for s in all_fixed if s['region']==region and HEALTH.due(s)]
+        if options:
+            best=min(options,key=lambda s:HEALTH.order(s,turn))
+            selected[source_key(best['url'])]=best
+    extra=[s for s in all_fixed if source_key(s['url']) not in selected and HEALTH.due(s)]
+    for s in sorted(extra,key=lambda s:HEALTH.order(s,turn))[:8]:
+        selected[source_key(s['url'])]=s
+    n=max(1,min(60,int(os.getenv('BATCH_SIZE','60'))))
+    batch=HEALTH.school_batch(schools,n,turn,region_name)
+    for s in batch:selected[source_key(s['url'])]=s
+    FALLBACKS=[s for s in all_fixed+schools if source_key(s['url']) not in selected and HEALTH.due(s)]
+    PLAN=dict(registryRows=len(raw),registryValid=len(schools),legacyRetired=len(legacy),schoolBatch=len(batch),curatedSources=len(all_fixed))
+    print('Anagrafica:',len(raw),'URL in rotazione:',len(schools),'selezionati:',len(batch),'legacy con equivalente moderno:',len(legacy))
+    if not raw:print('ATTENZIONE: manca schools.csv o è vuoto; attive le fonti regionali curate')
+    return list(selected.values())
 
 def main():
     api=os.getenv('SERVER_URL','').rstrip('/'); token=os.getenv('INGEST_TOKEN',''); dry=os.getenv('DRY_RUN')=='1'
     if not dry and (not api.startswith('https://') or not token):raise SystemExit('Configura SERVER_URL e INGEST_TOKEN')
     AI.start()
+    global HEALTH,FALLBACKS,PLAN
+    HEALTH=None;FALLBACKS=[];PLAN={}
     sources=source_list(); rows={}; ok=failed=0
     def post(path,body):
         r=requests.post(api+path,json=body,headers={'Authorization':'Bearer '+token},timeout=30,allow_redirects=False)
@@ -647,44 +726,81 @@ def main():
         except Exception as e:
             web['webErrors']=web.get('webErrors',0)+1
             print('Ricerca web non disponibile',type(e).__name__)
+    # Results from online discovery also respect a previous robots/TLS/DNS backoff.
+    if HEALTH:sources=[s for s in sources if HEALTH.due(s)]
+    sources=list({source_key(s['url']):s for s in reversed(sources)}.values())[::-1]
     # Serialize same-host sources; modest concurrency across groups.
     def regions(items):
         return sorted({region_name(s.get('region','')) for s in items} - {''})
-    completed=[]; errors={}
+    completed=[]; errors={}; submission_conflicts=set()
     groups={}
     for s in sources:groups.setdefault(urlsplit(s['url']).netloc,[]).append(s)
     def group(items):
         out=[]
         for s in items:
-            try:out.append((s,scan(s),None))
+            try:
+                actual=HEALTH.canonical(s) if HEALTH else ''
+                rr=scan(dict(s,url=actual)) if actual else scan(s)
+                out.append((s,rr,None))
             except Exception as e:out.append((s,[],str(e)))
         return out
+    def consume(result):
+        nonlocal ok,failed
+        for s,rr,e in result:
+            if HEALTH:
+                actual=HEALTH.canonical(s) or s['url']
+                target=Client._canonical.get(actual,actual)
+                HEALTH.record(s,e,canonical=target if target!=s['url'] else '')
+            if e is not None:
+                failed+=1
+                category=error_kind(e)
+                errors[category]=errors.get(category,0)+1
+                print('FAIL',s['url'],e[:180]);continue
+            completed.append(s)
+            ok+=1; print('OK',s['url'],len(rr))
+            if rr and s['kind']=='web' and (urlsplit(s['url']).hostname or '').endswith('.edu.it'):
+                discovered.add('https://'+urlsplit(s['url']).hostname+'/')
+            for r in rr:
+                prior=rows.get(r['id'])
+                if prior:
+                    r['codes']=' '.join(sorted(set(prior['codes'].split()+r['codes'].split())))
+                    if prior['deadline'] and not r['deadline']:r['deadline']=prior['deadline'];r['deadlineDay']=prior['deadlineDay']
+                    # Explicit incompatible channels on the same notice are never resolved by arbitrary order.
+                    def channel(x):return (x.get('method','unknown'),x.get('email',''),x.get('form',''))
+                    a,b=channel(prior),channel(r)
+                    if a[0]!='unknown' and b[0]!='unknown' and a!=b:submission_conflicts.add(r['id'])
+                    if r['id'] in submission_conflicts:r.update(method='unknown',email='',form='')
+                rows[r['id']]=r
+    fallback=[]
     with ThreadPoolExecutor(max_workers=4) as pool:
-        for result in pool.map(group,groups.values()):
-            for s,rr,e in result:
-                if e is not None:
-                    failed+=1
-                    category=next((k for k,pattern in [('dns','name or service|name resolution|nodename'),('redirect','redirect'),('tls','ssl|certifica'),('403','403 client'),('robots','robots.txt'),('timeout','timed out|timeout')] if re.search(pattern,e,re.I)),'other')
-                    errors[category]=errors.get(category,0)+1
-                    print('FAIL',s['url'],e[:180]);continue
-                completed.append(s)
-                ok+=1; print('OK',s['url'],len(rr))
-                if rr and s['kind']=='web' and urlsplit(s['url']).hostname.endswith('.edu.it'):
-                    discovered.add('https://'+urlsplit(s['url']).hostname+'/')
-                for r in rr:
-                    prior=rows.get(r['id']);
-                    if prior:
-                        r['codes']=' '.join(sorted(set(prior['codes'].split()+r['codes'].split())))
-                        if prior['deadline'] and not r['deadline']:r['deadline']=prior['deadline'];r['deadlineDay']=prior['deadlineDay']
-                        if prior.get('email') and not r.get('email') and r.get('method')!='form':continue
-                    rows[r['id']]=r
+        for result in pool.map(group,groups.values()):consume(result)
+        if HEALTH:
+            missed=set(REGIONS)-set(regions(completed))
+            tried={source_key(s['url']) for s in sources}
+            failed_hosts={urlsplit(s['url']).netloc for s in sources if s not in completed}
+            for region in sorted(missed):
+                options=[s for s in FALLBACKS if s['region']==region and source_key(s['url']) not in tried and urlsplit(s['url']).netloc not in failed_hosts]
+                if options:
+                    chosen=min(options,key=lambda s:(s['kind']!='office',HEALTH.order(s)))
+                    fallback.append(chosen);tried.add(source_key(chosen['url']))
+            fallback=fallback[:10]
+            byhost={}
+            for s in fallback:byhost.setdefault(urlsplit(s['url']).netloc,[]).append(s)
+            for result in pool.map(group,byhost.values()):consume(result)
+            sources.extend(fallback)
+    if HEALTH and not dry:HEALTH.save()
     values=deduplicate_content(list(rows.values())); stats=dict(ok=ok,failed=failed,rows=len(values),configured=len(sources),qualityVersion=2,withDeadline=sum(bool(r['deadline']) for r in values),withCodes=sum(bool(r['codes']) for r in values),withDeadlineDay=sum(bool(r.get('deadlineDay')) for r in values));stats.update(AI.stats());stats.update(web);stats["contacts"]=sum(bool(r.get("email")) for r in values);stats['duplicatesRemoved']=len(rows)-len(values)
-    stats.update(collectorVersion='4.1',regionsPlanned=len(regions(sources)),regionsRead=len(regions(completed)),
+    stats.update(collectorVersion='4.2',regionsPlanned=len(regions(sources)),regionsRead=len(regions(completed)),
         provincesRead=len({(region_name(s.get('region','')),s['province'].casefold()) for s in completed if s.get('province') and region_name(s.get('region',''))}),
         officesRead=sum(s['kind']=='office' for s in completed),failures=errors,
         forms=sum(r.get('method')=='form' for r in values),
         formLinks=sum(bool(r.get('form')) for r in values),
         officeContacts=sum(bool(r.get('officeEmail') or r.get('officePec')) for r in values))
+    stats.update(PLAN)
+    if HEALTH:stats.update(HEALTH.summary())
+    stats.update(sourcesByRegion={r:sum(region_name(s.get('region',''))==r for s in completed) for r in REGIONS},
+                 fallbackAttempts=len(fallback),regionsMissing=sorted(set(REGIONS)-set(regions(completed))),
+                 regionsPlannedNames=regions(sources),regionsReadNames=regions(completed))
     print('Regioni con fonti lette:',regions(completed))
     print('Regioni senza fonti lette:',sorted(set(REGIONS)-set(regions(completed))))
     print(stats)
